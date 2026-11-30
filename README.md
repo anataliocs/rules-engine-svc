@@ -1,98 +1,231 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# rules-engine-svc
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+A NestJS 11 service that polls Coinbase market data and pushes it to clients
+as reactive, non-blocking [RxJS](https://rxjs.dev) streams over
+[Server-Sent Events (SSE)](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events).
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+| Feed | SSE endpoint | Upstream | Emits when |
+| --- | --- | --- | --- |
+| ETH-USDC price | `GET /coinbase/sse/eth-usdc-price/` | Advanced Trade API: `GET api.coinbase.com/api/v3/brokerage/market/products/{id}` | the price changes |
+| ETH-USD 1-minute OHLCV candles | `GET /coinbase/sse/eth-usd-candles/` | Exchange API: `GET api.exchange.coinbase.com/products/{id}/candles` | any OHLCV value of the newest candle changes |
 
-## Description
+Both upstream endpoints are public market data, so no Coinbase account or API
+key is needed.
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+## Quick start
 
-## Project setup
+Requires Node.js ≥ 22.22 and pnpm 12 (pinned by `packageManager` in
+`package.json`). Docker is needed only for the e2e tests.
 
-```bash
-$ pnpm install
+```shell
+pnpm install
+pnpm start:dev                          # http://127.0.0.1:3000
+./scripts/coinbase/sse-curl.sh          # stream ETH-USDC prices in the terminal
+./scripts/coinbase/sse-candles-curl.sh  # stream ETH-USD candles in the terminal
 ```
 
-## Compile and run the project
+Example events:
 
-```bash
-# development
-$ pnpm run start
+```text
+id: 0
+data: {"productId":"ETH-USDC","baseCurrency":"ETH","quoteCurrency":"USDC","price":"1647.13","priceChangePercent24h":"0.4966","timestamp":"2026-11-30T01:36:19.883Z"}
 
-# watch mode
-$ pnpm run start:dev
-
-# production mode
-$ pnpm run start:prod
+id: 0
+data: {"productId":"ETH-USD","granularity":60,"start":"2026-11-30T02:47:00.000Z","open":1669.05,"high":1669.97,"low":1668.78,"close":1669.05,"volume":7.86674716}
 ```
 
-## Run tests
+### Thin clients
 
-```bash
-# unit tests
-$ pnpm run test
+Plain HTML plus ES modules, with no build step. Open these from WebStorm
+(right-click → **Open in Browser**), which serves them on port 63342. That
+origin is allowed by CORS in `src/main.ts`.
 
-# e2e tests
-$ pnpm run test:e2e
+- `client/src/sse/coinbase/eth-usdc-price.html`: live price with the 24h change.
+- `client/src/sse/coinbase/eth-usd-candles.html`: the current candle's OHLCV
+  and a table of recent candles. The table updates the forming candle in place.
 
-# test coverage
-$ pnpm run test:cov
+Each page uses the shared `client/src/sse/common/sseConnect.js` `EventSource`
+wrapper, and the browser reconnects on its own if the server restarts.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph app["rules-engine-svc"]
+        direction LR
+        sdkA["CoinbaseSdkService<br/>(CBAdvancedTradeClient)"]
+        sdkE["CoinbaseExchangeSdkService<br/>(CBExchangeClient)"]
+        svc["CoinbaseService<br/>SDK response → DTO"]
+        ctl["CoinbaseSseController<br/>one shared stream per topic"]
+        sdkA --> svc
+        sdkE --> svc
+        svc --> ctl
+    end
+    cbA["api.coinbase.com"] --> sdkA
+    cbE["api.exchange.coinbase.com"] --> sdkE
+    ctl -- "text/event-stream" --> curl["curl scripts"]
+    ctl -- "text/event-stream" --> html["HTML thin clients"]
 ```
 
-## Deployment
+Each upstream follows the same layers:
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+1. **SDK module** (`src/coinbasesdk/`, `src/coinbaseexchangesdk/`): a dynamic
+   module wrapping one [`coinbase-api`](https://github.com/tiagosiebler/coinbase-api)
+   client, configured from env. It makes one call at startup to check the
+   connection, so the app fails fast if Coinbase is unreachable.
+2. **Domain service** (`src/coinbase/coinbase.service.ts`): maps SDK responses
+   to the `TokenPrice` and `Candle` DTOs, wrapped as `Observable<MessageEvent>`s.
+3. **SSE controller** (`src/coinbase/coinbase.sse.controller.ts`): builds each
+   stream once with `sharedPollingSseStream` (`src/common/sse-utils.ts`):
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+   ```ts
+   timer(0, 5000).pipe(
+     mergeMap((n) => fetch(n).pipe(catchError(() => EMPTY))), // a failed poll is skipped, not fatal
+     distinctUntilChanged(key),                                 // emit only on change
+     shareReplay({ bufferSize: 1, refCount: true }),            // one poll for every client
+   );
+   ```
 
-```bash
-$ pnpm install -g @nestjs/mau
-$ mau deploy
+   The tick count is the SSE event `id`. However many clients connect, Coinbase
+   sees one request per 5 seconds per feed. A client that connects mid-stream
+   gets the latest event immediately. Polling stops when the last client
+   disconnects.
+
+The pattern follows
+[nestjs-typeorm-full-example](https://github.com/anataliocs/nestjs-typeorm-full-example)
+and the article
+[SSE, GraphQL and Ethereum with NestJS and a thin client](https://hellalabs.dev/sse-graphql-ethereum-nestjs-thinclient/).
+[`CLAUDE.md`](./CLAUDE.md) records the conventions for adding a feed.
+
+## Candle freshness: why the candle feed sends `start`/`end`
+
+The Exchange API's candles endpoint is behind Cloudflare and returns
+`cache-control: public, max-age=300`. A request without `start`/`end`:
+
+```text
+GET /products/ETH-USD/candles?granularity=60
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+always has the same URL, so every client in the world shares one cached
+response for up to **5 minutes**. When we polled it every 5 seconds, every
+response was a cache hit (`cf-cache-status: HIT`) with the same newest candle.
 
-## Resources
+| Time (UTC) | Newest candle | Lag | Cache |
+| --- | --- | --- | --- |
+| 02:39:45 | 02:39 | 0.8 min | HIT, age 7 s |
+| 02:40:06 | 02:39 | 1.1 min | HIT, age 27 s |
+| 02:40:26 | 02:39 | 1.4 min | HIT, age 48 s |
+| 02:40:47 | 02:39 | 1.8 min | HIT, age 68 s |
 
-Check out a few resources that may come in handy when working with NestJS:
+Polling faster than the cache refreshes makes no difference. Once the cached
+copy ages out, the feed is at most 5 minutes behind the market.
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+So each poll asks for a window covering only the last 5 buckets (`candleWindow()`
+in `src/coinbase/coinbase.service.ts`):
 
-## Support
+```text
+GET /products/ETH-USD/candles?granularity=60&start=2026-11-30T02:41:00.000Z&end=2026-11-30T02:45:46.500Z
+```
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+- **Fresh data.** `end` is the current time, so every poll has a URL nobody has
+  requested before. Cloudflare forwards it to Coinbase's origin
+  (`cf-cache-status: MISS`), and the forming candle updates live.
+- **Smaller responses.** 5 candles instead of the ~350 the endpoint returns by
+  default. The feed emits only the newest one.
+- **`start` is aligned** to a bucket boundary, and the window reaches 4 buckets
+  back. A new minute's candle appears a few seconds after the minute starts, so
+  the window must include the previous bucket.
 
-## Stay in touch
+The cost is that every poll reaches Coinbase's origin instead of the CDN: one
+request every 5 seconds per product for the whole server, because the stream is
+shared. That is far below Coinbase's public rate limit.
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+**A quirk you'll see:** right after a bucket rolls over, Coinbase can briefly
+report the previous bucket as newest again, carrying its final values. The
+stream passes that through, since those are the closed candle's final OHLCV. The
+candle page updates the table row for that bucket and keeps the headline on the
+newest bucket.
+
+**The cache headers alone don't tell you how fresh a response is.** The
+price endpoint (`api.coinbase.com/.../market/products/ETH-USDC`) sends an even
+longer `max-age=14400` and reports `cf-cache-status: HIT`, yet in 8 polls 2.5 s
+apart its price changed about every 3 seconds. Its edge copy evidently refreshes
+within seconds, so the price feed needs no window. When you add a feed, measure
+it: poll for a minute and compare the newest data to the wall clock.
+
+## Configuration
+
+Set in the environment, or in `.env.dev.local` / `.env` (both gitignored).
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `3000` | HTTP port |
+| `COINBASE_PRODUCT_ID` | `ETH-USDC` | Price feed product |
+| `COINBASE_CANDLE_PRODUCT_ID` | `ETH-USD` | Candle feed product |
+| `COINBASE_CANDLE_GRANULARITY` | `60` | Candle width in seconds: `60`, `300`, `900`, `3600`, `21600` or `86400`. Any other value stops the app at startup |
+| `COINBASE_API_BASE_URL` | `https://api.coinbase.com` | Advanced Trade API URL (the e2e tests point it at WireMock) |
+| `COINBASE_EXCHANGE_API_BASE_URL` | `https://api.exchange.coinbase.com` | Exchange API URL (the e2e tests point it at WireMock) |
+| `COINBASE_API_KEY` / `COINBASE_API_SECRET` | unset | Optional CDP API key. Only authenticated Advanced Trade endpoints need it, and the current feeds don't use them |
+
+The endpoint paths contain `eth-usdc`/`eth-usd`, but they serve whichever
+product is configured.
+
+## Development
+
+| Command | What it does |
+| --- | --- |
+| `pnpm check` | lint, then unit tests, then build. Stops at the first failure |
+| `pnpm start:dev` | run in watch mode |
+| `pnpm lint` | ESLint with `--fix` |
+| `npx tsc --noEmit -p tsconfig.json` | typecheck `src/` **and** `test/` (`nest build` only checks `src/`) |
+| `pnpm test` | unit tests |
+| `pnpm test:e2e` | e2e tests (Docker must be running) |
+
+### Tests
+
+- **Unit** (`src/**/*.spec.ts`): the controller and service with the SDKs
+  stubbed, using Jest fake timers. They cover DTO mapping, change detection,
+  skipped failures, the shared poll, config, and the candle window.
+- **E2E** (`test/*.e2e-spec.ts`): the full `AppModule` against a real HTTP
+  server. A [WireMock](https://wiremock.org) container, started with
+  [`@hellaweb3/wiremock-testcontainers-nodejs`](https://hellalabs.dev/wiremock-testcontainers-nodejs/),
+  stands in for both Coinbase APIs:
+  - Recorded Coinbase responses live in `test/__mocks__/wiremock/`.
+  - Tests add higher-priority stubs at runtime (WireMock scenarios for ordered
+    responses) to simulate price changes, a forming candle, 503s and empty
+    responses.
+  - They verify the app's upstream calls through WireMock's request journal.
+  - They read real `text/event-stream` frames over HTTP.
+
+### CI
+
+`.github/workflows/ci.yml` runs install (`--frozen-lockfile`), lint, unit
+tests, e2e tests and build on every push and pull request. The pnpm version
+comes from `packageManager` in `package.json`. To upgrade pnpm, bump that field,
+run `pnpm install`, and commit the lockfile in the same commit.
+
+## Project layout
+
+```text
+src/
+  sdk/sdk.common.ts                 SdkServiceBase lifecycle and status (shared)
+  common/message-utils.ts           buildMessageEvent: DTO → SSE MessageEvent
+  common/sse-utils.ts               sharedPollingSseStream
+  coinbasesdk/                      Advanced Trade API client module
+  coinbaseexchangesdk/              Exchange API client module (CandleTuple, CandleWindow)
+  coinbase/                         domain service, SSE controller, DTOs, module
+client/
+  src/sse/common/sseConnect.js      shared EventSource wrapper
+  src/sse/coinbase/                 thin client pages and their scripts
+  util/utils.js                     per-feed link builders
+scripts/coinbase/                   curl SSE clients
+test/
+  coinbase.e2e-spec.ts              price feed e2e
+  coinbase-candles.e2e-spec.ts      candle feed e2e
+  support/                          WireMock + stub helpers, SSE frame reader
+  __mocks__/wiremock/               recorded Coinbase responses
+```
 
 ## License
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+UNLICENSED, private.

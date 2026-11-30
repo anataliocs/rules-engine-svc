@@ -4,16 +4,20 @@ import request from 'supertest';
 import { App } from 'supertest/types';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
 import { AppModule } from './../src/app.module';
-import { startCoinbaseWiremock } from './support/coinbase-stubs';
+import {
+  startCoinbaseWiremock,
+  useCoinbaseWiremock,
+} from './support/coinbase-stubs';
 
 describe('AppController (e2e)', () => {
   let app: INestApplication<App>;
   let wiremock: StartedWiremockContainer;
+  let restoreEnv: () => void;
 
-  // AppModule's Coinbase client checks the API at boot; keep it off the network.
+  // AppModule's Coinbase clients call their APIs at boot; keep them off the network.
   beforeAll(async () => {
     wiremock = await startCoinbaseWiremock();
-    process.env.COINBASE_API_BASE_URL = wiremock.rpcUrl;
+    restoreEnv = useCoinbaseWiremock(wiremock);
   }, 120_000);
 
   beforeEach(async () => {
@@ -37,7 +41,7 @@ describe('AppController (e2e)', () => {
   });
 
   afterAll(async () => {
-    delete process.env.COINBASE_API_BASE_URL;
+    restoreEnv?.();
     await wiremock?.stop();
   });
 });

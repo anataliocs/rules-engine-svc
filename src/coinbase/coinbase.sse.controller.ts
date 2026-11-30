@@ -1,55 +1,50 @@
 import { Controller, Logger, Sse } from '@nestjs/common';
-import {
-  catchError,
-  distinctUntilChanged,
-  EMPTY,
-  mergeMap,
-  Observable,
-  shareReplay,
-  timer,
-} from 'rxjs';
+import { Observable } from 'rxjs';
+import { sharedPollingSseStream } from '../common/sse-utils';
 import { CoinbaseService } from './coinbase.service';
+import { Candle } from './dto/candle';
 import { TokenPrice } from './dto/token-price';
 
 export const PRICE_POLL_INTERVAL_MS = 5000;
+export const CANDLE_POLL_INTERVAL_MS = 5000;
 
 @Controller('/coinbase/sse')
 class CoinbaseSseController {
   private readonly logger = new Logger(CoinbaseSseController.name);
 
-  /**
-   * One Coinbase poll shared by every connected client, built once.
-   * - `timer(0, interval)`: poll immediately, then every interval; ticks are
-   *   0, 1, 2… and become the SSE event `id`s.
-   * - `catchError` per poll: a failed request is logged and skipped so a
-   *   transient API error does not terminate the stream.
-   * - `distinctUntilChanged`: only emit when the price changes (bounded
-   *   memory, unlike `distinct`).
-   * - `shareReplay({ bufferSize: 1, refCount: true })`: clients share one
-   *   poll, a client joining mid-stream gets the latest price immediately,
-   *   and polling stops once the last client disconnects.
-   */
+  /** Shared by all clients, emitted when the price changes. See `sharedPollingSseStream`. */
   private readonly ethUsdcPrice$: Observable<MessageEvent<TokenPrice>>;
 
+  /**
+   * Shared by all clients. Emits the newest candle whenever any of its OHLCV
+   * values change, which includes updates to the candle still being formed.
+   */
+  private readonly ethUsdCandles$: Observable<MessageEvent<Candle>>;
+
   constructor(private readonly coinbaseService: CoinbaseService) {
-    const fetchPrice = this.coinbaseService.subscribeToPriceForSse();
-    this.ethUsdcPrice$ = timer(0, PRICE_POLL_INTERVAL_MS).pipe(
-      mergeMap((n) =>
-        fetchPrice(n).pipe(
-          catchError((err: Error) => {
-            this.logger.warn(`Price poll ${n} failed: ${err.message}`);
-            return EMPTY;
-          }),
-        ),
-      ),
-      distinctUntilChanged((prev, curr) => prev.data.price === curr.data.price),
-      shareReplay({ bufferSize: 1, refCount: true }),
+    this.ethUsdcPrice$ = sharedPollingSseStream(
+      this.coinbaseService.subscribeToPriceForSse(),
+      (price) => price.price,
+      PRICE_POLL_INTERVAL_MS,
+      this.logger,
+    );
+    this.ethUsdCandles$ = sharedPollingSseStream(
+      this.coinbaseService.subscribeToCandlesForSse(),
+      ({ start, open, high, low, close, volume }) =>
+        `${start}|${open}|${high}|${low}|${close}|${volume}`,
+      CANDLE_POLL_INTERVAL_MS,
+      this.logger,
     );
   }
 
   @Sse('/eth-usdc-price')
   ethUsdcPrice(): Observable<MessageEvent<TokenPrice>> {
     return this.ethUsdcPrice$;
+  }
+
+  @Sse('/eth-usd-candles')
+  ethUsdCandles(): Observable<MessageEvent<Candle>> {
+    return this.ethUsdCandles$;
   }
 }
 

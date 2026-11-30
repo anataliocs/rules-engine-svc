@@ -2,7 +2,8 @@
 
 NestJS 11 service that wraps third-party SDKs/APIs and streams their data to
 clients as reactive, non-blocking RxJS streams over Server-Sent Events (SSE).
-The first integration is Coinbase (ETH-USDC price feed).
+Current feeds: Coinbase ETH-USDC price (Advanced Trade API) and ETH-USD OHLCV
+candles (Exchange API).
 
 ## Commands
 
@@ -14,7 +15,8 @@ pnpm lint           # eslint --fix
 npx tsc --noEmit -p tsconfig.json   # typecheck src + test
 pnpm test           # unit tests (src/**/*.spec.ts), fake timers, no network
 pnpm test:e2e       # e2e (test/*.e2e-spec.ts) – Docker must be running
-./scripts/coinbase/sse-curl.sh      # watch the SSE stream from a running app
+./scripts/coinbase/sse-curl.sh          # watch the ETH-USDC price stream from a running app
+./scripts/coinbase/sse-candles-curl.sh  # watch the ETH-USD candle stream
 ```
 
 Before calling a change done, run `pnpm check`, `npx tsc --noEmit -p tsconfig.json`
@@ -41,6 +43,7 @@ If `gh` has no credentials, clone the public repo into the scratchpad with
 ```
 src/sdk/sdk.common.ts                 # SdkServiceBase, SdkService, CONFIG_OPTIONS (shared)
 src/common/message-utils.ts           # buildMessageEvent (shared)
+src/common/sse-utils.ts               # sharedPollingSseStream (shared)
 src/<name>sdk/<name>SdkConfig.ts      # config interface (secrets optional, baseUrl override)
 src/<name>sdk/<name>.sdk.service.ts   # SDK wrapper
 src/<name>sdk/<name>Sdk.module.ts     # dynamic module: registerAsync({ imports, useFactory, inject })
@@ -57,6 +60,10 @@ test/<name>.e2e-spec.ts               # e2e against WireMock
 test/support/<name>-stubs.ts          # container start + stub helpers
 test/__mocks__/wiremock/{mappings,__files}/  # recorded API responses
 ```
+
+One SDK module per upstream client/host. Coinbase has two: `coinbasesdk/`
+(Advanced Trade, `CBAdvancedTradeClient`) and `coinbaseexchangesdk/` (Exchange,
+`CBExchangeClient`). Both feed one domain service, controller and module.
 
 Naming: kebab/dot-case for Nest files (`coinbase.sse.controller.ts`), camelCase
 for SDK module/config files (`coinbaseSdk.module.ts`) and client JS.
@@ -76,34 +83,38 @@ for SDK module/config files (`coinbaseSdk.module.ts`) and client JS.
 - `readonly _getXJson: () => Promise<Dto>` async arrow: calls the SDK, maps to the DTO.
 - `subscribeToXForSse(): (n: number) => Observable<MessageEvent<Dto>>` returns
   `(n) => from(buildMessageEvent<Dto>(n, this._getXJson))`.
-- DTOs are plain classes. Keep decimal values as strings (prices) to preserve precision.
+- DTOs are plain classes. Keep the upstream's numeric types: decimal strings
+  stay strings (Advanced Trade prices), and JSON numbers stay numbers (Exchange candles).
+- When the upstream returns nothing usable (e.g. an empty candle list), throw.
+  The stream's `catchError` then skips that poll. Never emit `{}`.
 
 **SSE controller** (`<name>.sse.controller.ts`)
 - `@Controller('/<name>/sse')`, `@Sse('/<topic>')`, `export default` the class.
-- Build each stream **once** (in the constructor) and return the same Observable from the handler:
+- Build each stream **once** in the constructor with `sharedPollingSseStream`
+  (`src/common/sse-utils.ts`), and return the same Observable from the handler:
   ```ts
-  timer(0, POLL_INTERVAL_MS).pipe(
-    mergeMap((n) => fetch(n).pipe(catchError(() => EMPTY))), // a failed poll is logged and skipped
-    distinctUntilChanged((a, b) => a.data.x === b.data.x),    // never `distinct` (unbounded memory)
-    shareReplay({ bufferSize: 1, refCount: true }),            // one poll for all clients
-  );
+  this.x$ = sharedPollingSseStream(service.subscribeToXForSse(), (d) => d.x, X_POLL_INTERVAL_MS, this.logger);
   ```
-- Use `timer(0, ms)` rather than `interval(ms).pipe(startWith(0))`. The latter
-  emits tick 0 twice, which produces duplicate SSE `id`s.
-- Without `catchError` on the inner Observable, one upstream error ends every client's stream.
+  Don't hand-roll the chain. The helper is `timer(0, ms)` → `mergeMap` with a
+  per-poll `catchError` → `distinctUntilChanged(key)` → `shareReplay({ bufferSize: 1, refCount: true })`,
+  and its doc comment explains why each step is there (including why not `interval` + `startWith`).
+- `key` decides what counts as a change. For a record that updates in place
+  (the candle still forming), key on every field that can change, not just its id.
 - Export the poll interval constant so tests can derive their timeouts from it.
 
 **Thin client**
 - Plain HTML + ES modules, no build step. Pico CSS v2 from
   `cdn.jsdelivr.net/npm/@picocss/pico@2.0.6`.
 - Keep the reference markup ids: `#connection-status`, `#progress-bar`, `#messages`, `#close-connection-button`.
+  The layout is `div.grid`: the event log on the left, the feed-specific view on the
+  right. Copy `client/src/sse/coinbase/eth-usdc-price.html` as the template.
 - Page JS: `new SSEConnect(url, createLink<Name>)`. Put any extra UI in an
   additional `eventSource.eventSource.addEventListener('message', ...)` rather
   than changing `sseConnect.js`.
 - Served by WebStorm's built-in server (ports 63342/63343). Those origins are
   in `enableCors` in `src/main.ts` (local dev only).
 
-**curl script**: copy `scripts/coinbase/sse-curl.sh`, with `curl -vs -N -H "Accept: text/event-stream"`,
+**curl script**: one per stream (`sse-<topic>-curl.sh`), copied from `scripts/coinbase/sse-curl.sh`, with `curl -vs -N -H "Accept: text/event-stream"`,
 an overridable `SSE_URL`, and a trailing-slash endpoint URL.
 
 ## Testing
@@ -115,15 +126,20 @@ skipped failures, and the shared poll.
 
 **E2E** (`test/*.e2e-spec.ts`), no mocks. A real HTTP API is replaced by WireMock in Docker:
 - `beforeAll` (120s timeout): `new WiremockContainer('wiremock/wiremock:3.13.2').withMappings(MOCKS_DIR).start()`,
-  then `waitUntilReady()`. Set `process.env.<NAME>_API_BASE_URL = wiremock.rpcUrl`.
+  then `waitUntilReady()` (both are in `startCoinbaseWiremock()`). Then
+  `restoreEnv = useCoinbaseWiremock(wiremock)` points **every** SDK's
+  `*_BASE_URL` env var at it. Add any new SDK's env var to `BASE_URL_ENV` in
+  `test/support/coinbase-stubs.ts`. One container serves both Coinbase APIs,
+  because their paths don't overlap.
 - `beforeEach`: boot the full `AppModule` (`createNestApplication()` + `init()`).
 - `afterEach`: `app.close()`, then `wiremock.reset()`, which removes runtime stubs and clears the request journal.
-- `afterAll`: delete the env var, then `wiremock.stop()`.
+- `afterAll`: `restoreEnv()`, then `wiremock.stop()`.
 - Any spec that boots `AppModule` must start WireMock, because every SDK calls out in `onModuleInit`.
 - Fixtures in `test/__mocks__/wiremock` are recorded from the real API
   (`mapping-*.json` with a `bodyFileName` pointing to `__files/body-*.json`).
 - Per-test behavior: POST priority-1 stubs to `wiremock.getMappingUrl()`
-  (`addStubs`). Ordered responses use WireMock scenarios (`pollSequence`).
+  (`addStubs`, `stubReturns`). Ordered responses use WireMock scenarios
+  (`requestSequence(criteria, name, ...responses)`; `pollSequence` for the price).
 - Assert upstream calls with `wiremock.countRequests(criteria)`.
 - Test the stream directly with `firstValueFrom(controller.x())`. Also test
   real HTTP framing with `app.listen(0)` and `test/support/sse.ts#readSseFrames`.
@@ -145,8 +161,26 @@ skipped failures, and the shared poll.
   `MessageEvent`, which has no `id`. In tests, read it with
   `(e as unknown as { id: number }).id`.
 - Env files are `.env.dev.local` then `.env` (both gitignored). Never commit API keys.
-- Coinbase public market data (`getPublicProduct`) needs no API key.
-  `COINBASE_API_KEY`/`COINBASE_API_SECRET` are optional.
+- Coinbase public market data (`getPublicProduct`, `getProductCandles`) needs
+  no API key. `COINBASE_API_KEY`/`COINBASE_API_SECRET` are optional.
+- Exchange candles come back as `[time, low, high, open, close, volume]` tuples,
+  newest first. `coinbase-api` types them as `any` and its doc comment lists only
+  5 fields, so `CandleTuple` in `coinbase.exchange.sdk.service.ts` types them.
+  `CBExchangeClient` has no `/time` call, so its startup check is `getProduct`.
+- `api.exchange.coinbase.com/products/{id}/candles` is behind Cloudflare with
+  `cache-control: public, max-age=300`. Without `start`/`end`, every poll hits
+  the same cache entry and the newest candle can be up to 5 minutes old. So
+  every poll sends `candleWindow()` (the last 5 buckets, `end` = now), which is
+  a new cache key each time. Keep that window. README "Candle freshness" has
+  the measurements.
+- The cache headers alone don't tell you how fresh a response is: the price
+  endpoint says `max-age=14400` + `HIT` but refreshes within seconds. For any
+  new polled feed, measure freshness live (poll for a minute, compare to the
+  wall clock) before trusting it.
+- Right after a bucket rolls over, the newest candle can briefly go back to the
+  previous bucket, carrying its final values. The stream passes it through
+  (`distinctUntilChanged` sees a change). Clients must update rows by `start`
+  and not assume `start` only increases.
 
 ## Env vars
 
@@ -156,3 +190,6 @@ skipped failures, and the shared poll.
 | `COINBASE_PRODUCT_ID` | Price feed product (default `ETH-USDC`) |
 | `COINBASE_API_BASE_URL` | Override Coinbase API URL (e2e: WireMock) |
 | `COINBASE_API_KEY` / `COINBASE_API_SECRET` | Optional CDP API key for authenticated endpoints |
+| `COINBASE_CANDLE_PRODUCT_ID` | Candle feed product (default `ETH-USD`) |
+| `COINBASE_CANDLE_GRANULARITY` | Candle width in seconds: 60, 300, 900, 3600, 21600 or 86400 (default 60; anything else fails at boot) |
+| `COINBASE_EXCHANGE_API_BASE_URL` | Override Coinbase Exchange API URL (e2e: WireMock) |

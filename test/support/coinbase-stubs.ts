@@ -8,10 +8,14 @@ import {
 } from '@hellaweb3/wiremock-testcontainers-nodejs';
 
 /**
- * WireMock stands in for https://api.coinbase.com. The app's Coinbase client
- * is pointed at it via `COINBASE_API_BASE_URL`.
+ * WireMock stands in for both Coinbase APIs, whose paths don't overlap:
+ *
+ *   Advanced Trade (api.coinbase.com)          /api/v3/brokerage/...
+ *   Exchange       (api.exchange.coinbase.com) /products/...
  *
  *   app ──▶ WireMock ──▶ recorded responses (test/__mocks__/wiremock)
+ *
+ * `useCoinbaseWiremock()` points both SDK clients at it via env vars.
  *
  * The recorded stubs answer every request by default. A test that needs a
  * different price or a failure adds a higher-priority stub at runtime with
@@ -53,6 +57,56 @@ export async function startCoinbaseWiremock(): Promise<StartedWiremockContainer>
   return wiremock;
 }
 
+/** Env vars that point each Coinbase SDK client at a base URL. */
+const BASE_URL_ENV = [
+  'COINBASE_API_BASE_URL',
+  'COINBASE_EXCHANGE_API_BASE_URL',
+] as const;
+
+/**
+ * Point every Coinbase SDK client at `wiremock`. Call it before booting
+ * `AppModule`, because each SDK calls its API in `onModuleInit`. Returns a
+ * function that restores the env.
+ */
+export function useCoinbaseWiremock(
+  wiremock: StartedWiremockContainer,
+): () => void {
+  for (const name of BASE_URL_ENV) process.env[name] = wiremock.rpcUrl;
+  return () => BASE_URL_ENV.forEach((name) => delete process.env[name]);
+}
+
+export const ETH_USD_PRODUCT_PATH = '/products/ETH-USD';
+export const ETH_USD_CANDLES_PATH = '/products/ETH-USD/candles';
+
+/** `[time, low, high, open, close, volume]`, newest first. */
+export type RecordedCandle = [number, number, number, number, number, number];
+
+/** The recorded Exchange API 1-minute candles for ETH-USD (5 most recent). */
+export const RECORDED_ETH_USD_CANDLES = JSON.parse(
+  readFileSync(
+    join(MOCKS_DIR, '__files', 'body-exchange-products-eth-usd-candles.json'),
+    'utf8',
+  ),
+) as RecordedCandle[];
+
+/** Journal criteria for ETH-USD 1-minute candle polls. */
+export const ethUsdCandlePolls: WiremockRequestCriteria = {
+  method: 'GET',
+  urlPath: ETH_USD_CANDLES_PATH,
+  queryParameters: { granularity: { equalTo: '60' } },
+};
+
+/** Journal criteria for the Exchange SDK's startup product check. */
+export const exchangeProductCalls: WiremockRequestCriteria = {
+  method: 'GET',
+  url: ETH_USD_PRODUCT_PATH,
+};
+
+/** A 200 candles response with `candles` (newest first). */
+export function candles(...candles: RecordedCandle[]): object {
+  return { status: 200, jsonBody: candles };
+}
+
 /** Journal criteria for ETH-USDC price polls. */
 export const ethUsdcPolls: WiremockRequestCriteria = {
   method: 'GET',
@@ -66,15 +120,24 @@ export const serverTimeCalls: WiremockRequestCriteria = {
 };
 
 /**
- * A stub answering ETH-USDC polls with `response`, overriding the recorded
- * stub (priority 1 beats WireMock's default of 5). `extra` passes stub fields
- * such as `scenarioName` through.
+ * A stub answering `request` with `response`, overriding the recorded stub
+ * (priority 1 beats WireMock's default of 5). `extra` passes stub fields such
+ * as `scenarioName` through.
  */
+export function stubReturns(
+  request: WiremockRequestCriteria,
+  response: object,
+  extra: Record<string, unknown> = {},
+): WiremockStubMapping {
+  return { priority: 1, request, response, ...extra };
+}
+
+/** `stubReturns` for ETH-USDC price polls. */
 export function ethUsdcPollReturns(
   response: object,
   extra: Record<string, unknown> = {},
 ): WiremockStubMapping {
-  return { priority: 1, request: ethUsdcPolls, response, ...extra };
+  return stubReturns(ethUsdcPolls, response, extra);
 }
 
 /** A 200 response: the recorded product with its price replaced. */
@@ -83,16 +146,25 @@ export function priced(price: string): object {
 }
 
 /**
- * Chains `responses` into a WireMock scenario: the n-th poll gets the n-th
- * response, and the last one repeats.
+ * Chains `responses` into a WireMock scenario: the n-th ETH-USDC price poll
+ * gets the n-th response, and the last one repeats.
  */
 export function pollSequence(
   scenarioName: string,
   ...responses: object[]
 ): WiremockStubMapping[] {
+  return requestSequence(ethUsdcPolls, scenarioName, ...responses);
+}
+
+/** `pollSequence` for any `request`. */
+export function requestSequence(
+  request: WiremockRequestCriteria,
+  scenarioName: string,
+  ...responses: object[]
+): WiremockStubMapping[] {
   const state = (i: number) => (i === 0 ? 'Started' : `poll-${i}`);
   return responses.map((response, i) =>
-    ethUsdcPollReturns(response, {
+    stubReturns(request, response, {
       scenarioName,
       requiredScenarioState: state(i),
       ...(i < responses.length - 1 ? { newScenarioState: state(i + 1) } : {}),

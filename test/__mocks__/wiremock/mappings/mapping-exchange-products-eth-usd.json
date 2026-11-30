@@ -1,0 +1,16 @@
+{
+  "id": "2657fc63-3b6d-523f-b197-5fdfcc276c5c",
+  "name": "Coinbase Exchange product ETH-USD",
+  "request": {
+    "url": "/products/ETH-USD",
+    "method": "GET"
+  },
+  "response": {
+    "status": 200,
+    "bodyFileName": "body-exchange-products-eth-usd.json",
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8"
+    }
+  },
+  "uuid": "2657fc63-3b6d-523f-b197-5fdfcc276c5c"
+}

@@ -17,6 +17,7 @@ import {
   RECORDED_ETH_USDC,
   serverTimeCalls,
   startCoinbaseWiremock,
+  useCoinbaseWiremock,
 } from './support/coinbase-stubs';
 import { readSseFrames } from './support/sse';
 
@@ -40,12 +41,13 @@ const RECORDED_TOKEN_PRICE: Omit<TokenPrice, 'timestamp'> = {
 
 describe('Coinbase API (e2e)', () => {
   let wiremock: StartedWiremockContainer;
+  let restoreEnv: () => void;
   let app: INestApplication<App>;
   let sse: CoinbaseSseController;
 
   beforeAll(async () => {
     wiremock = await startCoinbaseWiremock();
-    process.env.COINBASE_API_BASE_URL = wiremock.rpcUrl;
+    restoreEnv = useCoinbaseWiremock(wiremock);
   }, 120_000);
 
   beforeEach(async () => {
@@ -63,7 +65,7 @@ describe('Coinbase API (e2e)', () => {
   });
 
   afterAll(async () => {
-    delete process.env.COINBASE_API_BASE_URL;
+    restoreEnv?.();
     await wiremock?.stop();
   });
 

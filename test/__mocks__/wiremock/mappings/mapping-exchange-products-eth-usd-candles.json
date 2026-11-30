@@ -1,0 +1,21 @@
+{
+  "id": "c592761b-ec4f-53e8-8199-8ad55d24156c",
+  "name": "Coinbase Exchange candles ETH-USD 1m",
+  "request": {
+    "urlPath": "/products/ETH-USD/candles",
+    "method": "GET",
+    "queryParameters": {
+      "granularity": {
+        "equalTo": "60"
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "bodyFileName": "body-exchange-products-eth-usd-candles.json",
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8"
+    }
+  },
+  "uuid": "c592761b-ec4f-53e8-8199-8ad55d24156c"
+}
