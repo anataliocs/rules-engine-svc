@@ -135,6 +135,11 @@ skipped failures, and the shared poll.
   `tsconfig.jest.json` (`allowJs`, CommonJS) and
   `transformIgnorePatterns: ["/node_modules/(?!\\.pnpm/jose@|jose/)"]`. Add any
   other ESM-only dependency to that pattern rather than `jest.mock`-ing it.
+- pnpm is pinned by `packageManager` in `package.json`, and CI's
+  `pnpm/action-setup` reads it, so don't add `version:` to the workflow. Older
+  pnpm (≤9) rejects our `pnpm-workspace.yaml` (only `allowBuilds`, no
+  `packages`) with "packages field missing or empty". To upgrade pnpm, bump
+  `packageManager`, run `pnpm install`, and commit the lockfile with it.
 - Keep `@nestjs/config` on `^4`. v12 is ESM-only and breaks Jest.
 - `buildMessageEvent` casts Nest's `{ type, id, data, retry }` to the DOM
   `MessageEvent`, which has no `id`. In tests, read it with
