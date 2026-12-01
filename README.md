@@ -1,16 +1,18 @@
 # rules-engine-svc
 
-A NestJS 11 service that polls Coinbase market data and pushes it to clients
-as reactive, non-blocking [RxJS](https://rxjs.dev) streams over
+A NestJS 11 service that polls Coinbase market data, subscribes to on-chain
+Uniswap events, and pushes both to clients as reactive, non-blocking [RxJS](https://rxjs.dev) streams over
 [Server-Sent Events (SSE)](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events).
 
 | Feed | SSE endpoint | Upstream | Emits when |
 | --- | --- | --- | --- |
 | ETH-USDC price | `GET /coinbase/sse/eth-usdc-price/` | Advanced Trade API: `GET api.coinbase.com/api/v3/brokerage/market/products/{id}` | the price changes |
 | ETH-USD 1-minute OHLCV candles | `GET /coinbase/sse/eth-usd-candles/` | Exchange API: `GET api.exchange.coinbase.com/products/{id}/candles` | any OHLCV value of the newest candle changes |
+| ETH/USDC on-chain spot price | `GET /ethers/sse/eth-usdc-price/` | Ethereum WebSocket JSON-RPC: the Uniswap V2 USDC/WETH pair's `Sync` events (`eth_subscribe`) | the pool's reserve ratio changes on chain (pushed, not polled) |
 
-Both upstream endpoints are public market data, so no Coinbase account or API
-key is needed.
+The Coinbase endpoints are public market data, so no Coinbase account or API
+key is needed. The on-chain feed defaults to a public, keyless WebSocket RPC
+node (`wss://ethereum-rpc.publicnode.com`).
 
 ## Quick start
 
@@ -22,6 +24,7 @@ pnpm install
 pnpm start:dev                          # http://127.0.0.1:3000
 ./scripts/coinbase/sse-curl.sh          # stream ETH-USDC prices in the terminal
 ./scripts/coinbase/sse-candles-curl.sh  # stream ETH-USD candles in the terminal
+./scripts/ethers/sse-curl.sh            # stream the on-chain ETH/USDC spot price
 ```
 
 Example events:
@@ -32,6 +35,9 @@ data: {"productId":"ETH-USDC","baseCurrency":"ETH","quoteCurrency":"USDC","price
 
 id: 0
 data: {"productId":"ETH-USD","granularity":60,"start":"2026-11-30T02:47:00.000Z","open":1669.05,"high":1669.97,"low":1668.78,"close":1669.05,"volume":7.86674716}
+
+id: 1
+data: {"pair":"0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc","baseToken":"WETH","quoteToken":"USDC","price":"1660.749526","reserve0":"8289433200970","reserve1":"4991380739688467948401","source":"Sync","blockNumber":26531655,"transactionHash":"0x5549…271d","logIndex":271,"timestamp":"2026-12-01T00:22:52.592Z"}
 ```
 
 ### Thin clients
@@ -43,6 +49,9 @@ origin is allowed by CORS in `src/main.ts`.
 - `client/src/sse/coinbase/eth-usdc-price.html`: live price with the 24h change.
 - `client/src/sse/coinbase/eth-usd-candles.html`: the current candle's OHLCV
   and a table of recent candles. The table updates the forming candle in place.
+- `client/src/sse/ethers/eth-usdc-price.html`: the on-chain spot price with
+  its block, its source (snapshot or `Sync` event), the pool's reserves, and
+  Etherscan links.
 
 Each page uses the shared `client/src/sse/common/sseConnect.js` `EventSource`
 wrapper, and the browser reconnects on its own if the server restarts.
@@ -57,14 +66,21 @@ flowchart LR
         sdkE["CoinbaseExchangeSdkService<br/>(CBExchangeClient)"]
         svc["CoinbaseService<br/>SDK response → DTO"]
         ctl["CoinbaseSseController<br/>one shared stream per topic"]
+        sdkW["EthersSdkService<br/>(WebSocketProvider + pair Contract)"]
+        esvc["EthersService<br/>reserves → SpotPrice"]
+        ectl["EthersSseController<br/>one shared push stream"]
         sdkA --> svc
         sdkE --> svc
         svc --> ctl
+        sdkW --> esvc --> ectl
     end
     cbA["api.coinbase.com"] --> sdkA
     cbE["api.exchange.coinbase.com"] --> sdkE
+    eth["Ethereum node (wss)<br/>Uniswap V2 USDC/WETH Sync"] -- "eth_subscribe logs" --> sdkW
     ctl -- "text/event-stream" --> curl["curl scripts"]
     ctl -- "text/event-stream" --> html["HTML thin clients"]
+    ectl -- "text/event-stream" --> curl
+    ectl -- "text/event-stream" --> html
 ```
 
 Each upstream follows the same layers:
@@ -90,6 +106,32 @@ Each upstream follows the same layers:
    sees one request per 5 seconds per feed. A client that connects mid-stream
    gets the latest event immediately. Polling stops when the last client
    disconnects.
+
+### On-chain spot price: a push stream
+
+The ethers feed has no polling. It follows the same layers:
+
+1. **SDK module** (`src/etherssdk/`): an ethers v6 `WebSocketProvider` plus a
+   `Contract` for the pair (`token0`, `token1`, `getReserves`, `Sync`). ethers
+   v6 never reconnects a dropped WebSocket, so the service watches the socket.
+   On close it reports the disconnect and reconnects with exponential backoff
+   (1 s doubling, up to 30 s). Calls made while disconnected fail fast.
+2. **Domain service** (`src/ethers/ethers.service.ts`): checks at startup that
+   the pair really holds USDC/WETH. On subscribe, it subscribes to `Sync` first
+   and then reads a `getReserves` snapshot pinned to the latest block. So a
+   client gets a price immediately: mainnet `Sync`s can be a minute apart, and
+   none can slip in between the two. After that, each `Sync` log becomes a
+   `SpotPrice`. Anything at or before the last emitted (block, log index) is
+   dropped, so a slow snapshot can't roll the price back.
+   `price = (reserve0 / 10^6) / (reserve1 / 10^18)` is computed in bigint and
+   rounded down to 6 decimals. It is the pool's mid-market price, before the
+   0.3% swap fee.
+3. **SSE controller** (`src/ethers/ethers.sse.controller.ts`): builds the
+   stream once with `sharedEventSseStream`. `retry` with backoff resubscribes
+   after a disconnect, and the fresh snapshot fills the gap. Then come
+   `distinctUntilChanged(price)` and
+   `shareReplay({ bufferSize: 1, refCount: true })`, which give one
+   `eth_subscribe` for all clients, removed when the last one leaves.
 
 The pattern follows
 [nestjs-typeorm-full-example](https://github.com/anataliocs/nestjs-typeorm-full-example)
@@ -166,6 +208,8 @@ Set in the environment, or in `.env.dev.local` / `.env` (both gitignored).
 | `COINBASE_API_BASE_URL` | `https://api.coinbase.com` | Advanced Trade API URL (the e2e tests point it at WireMock) |
 | `COINBASE_EXCHANGE_API_BASE_URL` | `https://api.exchange.coinbase.com` | Exchange API URL (the e2e tests point it at WireMock) |
 | `COINBASE_API_KEY` / `COINBASE_API_SECRET` | unset | Optional CDP API key. Only authenticated Advanced Trade endpoints need it, and the current feeds don't use them |
+| `ETHERS_WS_RPC_URL` | `wss://ethereum-rpc.publicnode.com` | Ethereum mainnet WebSocket JSON-RPC URL (`ws://`/`wss://`). It may embed a provider key; only its host is logged. The e2e tests point it at anvil |
+| `ETHERS_PAIR_ADDRESS` | `0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc` | Uniswap V2 pair to watch. It must hold USDC (token0) and WETH (token1), or the app stops at startup |
 
 The endpoint paths contain `eth-usdc`/`eth-usd`, but they serve whichever
 product is configured.
@@ -197,6 +241,24 @@ product is configured.
   - They verify the app's upstream calls through WireMock's request journal.
   - They read real `text/event-stream` frames over HTTP.
 
+  WireMock can't serve WebSocket subscriptions, so for the on-chain feed an
+  [anvil](https://getfoundry.sh/anvil/) node, started with
+  [`@hellaweb3/foundryanvil-testcontainers-nodejs`](https://hellalabs.dev/foundryanvil-testcontainers-nodejs/),
+  stands in for the RPC node:
+  - The tests deploy `test/contracts/MockUniswapV2Pair.sol` (the real pair's
+    `token0`/`token1`/`getReserves`/`Sync` surface) with recorded mainnet
+    reserves.
+  - Each `setReserves` transaction mines a real `Sync` log to the app's
+    `eth_subscribe`.
+  - A local TCP proxy (`test/support/tcp-proxy.ts`) cuts the WebSocket to test
+    reconnects.
+  - Every spec that boots `AppModule` starts anvil too.
+  - The compiled artifact is committed. After changing the contract, run
+    `./scripts/ethers/build-mock-pair.sh` (needs Foundry).
+
+  [`failure-state.md`](./failure-state.md) records the bugs the e2e suite found
+  and how they were fixed.
+
 ### CI
 
 `.github/workflows/ci.yml` runs install (`--frozen-lockfile`), lint, unit
@@ -210,19 +272,26 @@ run `pnpm install`, and commit the lockfile in the same commit.
 src/
   sdk/sdk.common.ts                 SdkServiceBase lifecycle and status (shared)
   common/message-utils.ts           buildMessageEvent: DTO → SSE MessageEvent
-  common/sse-utils.ts               sharedPollingSseStream
+  common/sse-utils.ts               sharedPollingSseStream, sharedEventSseStream
   coinbasesdk/                      Advanced Trade API client module
   coinbaseexchangesdk/              Exchange API client module (CandleTuple, CandleWindow)
   coinbase/                         domain service, SSE controller, DTOs, module
+  etherssdk/                        ethers WebSocket provider + Uniswap V2 pair (reconnects)
+  ethers/                           spot price domain service, SSE controller, DTO, module
 client/
   src/sse/common/sseConnect.js      shared EventSource wrapper
   src/sse/coinbase/                 thin client pages and their scripts
+  src/sse/ethers/                   on-chain spot price page and script
   util/utils.js                     per-feed link builders
 scripts/coinbase/                   curl SSE clients
+scripts/ethers/                     curl SSE client, mock pair build script
 test/
   coinbase.e2e-spec.ts              price feed e2e
   coinbase-candles.e2e-spec.ts      candle feed e2e
-  support/                          WireMock + stub helpers, SSE frame reader
+  ethers.e2e-spec.ts                on-chain spot price e2e (anvil)
+  support/                          WireMock + stub helpers, anvil + mock pair helpers, TCP proxy, SSE frame reader
+  contracts/                        MockUniswapV2Pair.sol
+  artifacts/                        its compiled ABI + bytecode
   __mocks__/wiremock/               recorded Coinbase responses
 ```
 

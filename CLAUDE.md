@@ -2,8 +2,9 @@
 
 NestJS 11 service that wraps third-party SDKs/APIs and streams their data to
 clients as reactive, non-blocking RxJS streams over Server-Sent Events (SSE).
-Current feeds: Coinbase ETH-USDC price (Advanced Trade API) and ETH-USD OHLCV
-candles (Exchange API).
+Current feeds: Coinbase ETH-USDC price (Advanced Trade API), ETH-USD OHLCV
+candles (Exchange API), and the on-chain ETH/USDC spot price pushed from the
+Uniswap V2 pair's `Sync` events over a WebSocket RPC (ethers v6).
 
 ## Commands
 
@@ -17,6 +18,8 @@ pnpm test           # unit tests (src/**/*.spec.ts), fake timers, no network
 pnpm test:e2e       # e2e (test/*.e2e-spec.ts) – Docker must be running
 ./scripts/coinbase/sse-curl.sh          # watch the ETH-USDC price stream from a running app
 ./scripts/coinbase/sse-candles-curl.sh  # watch the ETH-USD candle stream
+./scripts/ethers/sse-curl.sh            # watch the on-chain ETH/USDC spot price stream
+./scripts/ethers/build-mock-pair.sh     # recompile test/contracts → test/artifacts (needs forge)
 ```
 
 Before calling a change done, run `pnpm check`, `npx tsc --noEmit -p tsconfig.json`
@@ -43,7 +46,7 @@ If `gh` has no credentials, clone the public repo into the scratchpad with
 ```
 src/sdk/sdk.common.ts                 # SdkServiceBase, SdkService, CONFIG_OPTIONS (shared)
 src/common/message-utils.ts           # buildMessageEvent (shared)
-src/common/sse-utils.ts               # sharedPollingSseStream (shared)
+src/common/sse-utils.ts               # sharedPollingSseStream, sharedEventSseStream (shared)
 src/<name>sdk/<name>SdkConfig.ts      # config interface (secrets optional, baseUrl override)
 src/<name>sdk/<name>.sdk.service.ts   # SDK wrapper
 src/<name>sdk/<name>Sdk.module.ts     # dynamic module: registerAsync({ imports, useFactory, inject })
@@ -64,6 +67,7 @@ test/__mocks__/wiremock/{mappings,__files}/  # recorded API responses
 One SDK module per upstream client/host. Coinbase has two: `coinbasesdk/`
 (Advanced Trade, `CBAdvancedTradeClient`) and `coinbaseexchangesdk/` (Exchange,
 `CBExchangeClient`). Both feed one domain service, controller and module.
+`etherssdk/` + `ethers/` are the on-chain feed (one WebSocket RPC node).
 
 Naming: kebab/dot-case for Nest files (`coinbase.sse.controller.ts`), camelCase
 for SDK module/config files (`coinbaseSdk.module.ts`) and client JS.
@@ -102,6 +106,22 @@ for SDK module/config files (`coinbaseSdk.module.ts`) and client JS.
   (the candle still forming), key on every field that can change, not just its id.
 - Export the poll interval constant so tests can derive their timeouts from it.
 
+**Push streams (upstream subscriptions, e.g. on-chain events)**: the same
+layers, with these differences (reference: `src/ethers/`):
+- The SDK service exposes listener registration (`onSync`/`offSync`,
+  `onDisconnect`) next to its Promise methods. ethers v6 `WebSocketProvider`
+  never reconnects, so the SDK watches the socket's `close`, marks itself
+  disconnected, notifies `onDisconnect`, and reopens with backoff. Calls made
+  while disconnected must reject at once. Build the provider on
+  `GuardedWebSocketProvider` (ethers fires `eth_unsubscribe` without handling it).
+- The domain service's `subscribeToXForSse(): Observable<Dto>` subscribes to
+  the events **first**, then emits a snapshot, drops anything not newer on
+  chain than the last emission (block, log index), and errors on disconnect.
+- The controller uses `sharedEventSseStream(source, key, retryBaseMs, retryMaxMs, logger)`:
+  `retry` (backoff) → `distinctUntilChanged` → `map` to `MessageEvent` (ids count emissions) → `shareReplay`.
+- Validate what you subscribe to at startup (e.g. the pair's tokens), since a
+  wrong address gives silently wrong prices.
+
 **Thin client**
 - Plain HTML + ES modules, no build step. Pico CSS v2 from
   `cdn.jsdelivr.net/npm/@picocss/pico@2.0.6`.
@@ -134,7 +154,19 @@ skipped failures, and the shared poll.
 - `beforeEach`: boot the full `AppModule` (`createNestApplication()` + `init()`).
 - `afterEach`: `app.close()`, then `wiremock.reset()`, which removes runtime stubs and clears the request journal.
 - `afterAll`: `restoreEnv()`, then `wiremock.stop()`.
-- Any spec that boots `AppModule` must start WireMock, because every SDK calls out in `onModuleInit`.
+- Any spec that boots `AppModule` must start WireMock **and** anvil
+  (`startEthersUpstream()` in `test/support/ethers-anvil.ts`), because every SDK
+  calls out in `onModuleInit`. Otherwise the ethers SDK would reach mainnet.
+- WebSocket upstreams (the ethers feed) can't use WireMock. Use anvil
+  (`@hellaweb3/foundryanvil-testcontainers-nodejs`, image pinned in
+  `ethers-anvil.ts`) with `MockUniswapV2Pair` deployed. `setReserves` mines a
+  real `Sync` log. Cut the socket with `test/support/tcp-proxy.ts`
+  (`dropConnections()`). Before mining a tx a test expects to receive, wait
+  for the subscription to exist (`sdk.syncListenerCount() === 1`, or the first
+  snapshot event). Poll with `waitFor`, never fixed sleeps.
+- A test that expects `app.init()` to fail must still `app.close()`: Nest skips
+  shutdown hooks on a failed init, and the leaked socket keeps Jest from exiting.
+  `failure-state.md` lists the bugs the e2e suite has caught.
 - Fixtures in `test/__mocks__/wiremock` are recorded from the real API
   (`mapping-*.json` with a `bodyFileName` pointing to `__files/body-*.json`).
 - Per-test behavior: POST priority-1 stubs to `wiremock.getMappingUrl()`
@@ -182,6 +214,16 @@ skipped failures, and the shared poll.
   (`distinctUntilChanged` sees a change). Clients must update rows by `start`
   and not assume `start` only increases.
 
+- ethers v6 `WebSocketProvider` doesn't reconnect (its `onclose` is
+  commented out). A dropped socket silently stops subscriptions, and pending
+  requests never settle. `EthersSdkService` handles this. Don't swap it for a
+  bare provider.
+- Mainnet `Sync` on the USDC/WETH pair is sparse (3 in 90 s measured; several
+  can land in one block, ordered by `logIndex`). That's why the stream starts
+  with a `getReserves` snapshot.
+- The pair's token0 is USDC (6 decimals) and token1 is WETH (18). Price math
+  is bigint and rounds down to 6 decimals. Never use floats for reserves.
+
 ## Env vars
 
 | Var | Purpose |
@@ -193,3 +235,5 @@ skipped failures, and the shared poll.
 | `COINBASE_CANDLE_PRODUCT_ID` | Candle feed product (default `ETH-USD`) |
 | `COINBASE_CANDLE_GRANULARITY` | Candle width in seconds: 60, 300, 900, 3600, 21600 or 86400 (default 60; anything else fails at boot) |
 | `COINBASE_EXCHANGE_API_BASE_URL` | Override Coinbase Exchange API URL (e2e: WireMock) |
+| `ETHERS_WS_RPC_URL` | Ethereum WebSocket RPC URL (default `wss://ethereum-rpc.publicnode.com`; e2e: anvil via TCP proxy). May contain a key, so only its host is logged |
+| `ETHERS_PAIR_ADDRESS` | Uniswap V2 pair (default USDC/WETH `0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc`; must hold USDC/WETH or boot fails) |

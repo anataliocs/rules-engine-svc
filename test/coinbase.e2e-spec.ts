@@ -19,6 +19,7 @@ import {
   startCoinbaseWiremock,
   useCoinbaseWiremock,
 } from './support/coinbase-stubs';
+import { startEthersUpstream } from './support/ethers-anvil';
 import { readSseFrames } from './support/sse';
 
 const SSE_PATH = '/coinbase/sse/eth-usdc-price/';
@@ -42,11 +43,15 @@ const RECORDED_TOKEN_PRICE: Omit<TokenPrice, 'timestamp'> = {
 describe('Coinbase API (e2e)', () => {
   let wiremock: StartedWiremockContainer;
   let restoreEnv: () => void;
+  let ethers: { stop: () => Promise<void> };
   let app: INestApplication<App>;
   let sse: CoinbaseSseController;
 
   beforeAll(async () => {
-    wiremock = await startCoinbaseWiremock();
+    [wiremock, ethers] = await Promise.all([
+      startCoinbaseWiremock(),
+      startEthersUpstream(),
+    ]);
     restoreEnv = useCoinbaseWiremock(wiremock);
   }, 120_000);
 
@@ -66,7 +71,7 @@ describe('Coinbase API (e2e)', () => {
 
   afterAll(async () => {
     restoreEnv?.();
-    await wiremock?.stop();
+    await Promise.allSettled([wiremock?.stop(), ethers?.stop()]);
   });
 
   async function listenUrl(): Promise<string> {

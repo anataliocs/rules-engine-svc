@@ -1,0 +1,119 @@
+{
+  "abi": [
+    {
+      "type": "constructor",
+      "inputs": [
+        {
+          "name": "_token0",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "_token1",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "_reserve0",
+          "type": "uint112",
+          "internalType": "uint112"
+        },
+        {
+          "name": "_reserve1",
+          "type": "uint112",
+          "internalType": "uint112"
+        }
+      ],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "getReserves",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "_reserve0",
+          "type": "uint112",
+          "internalType": "uint112"
+        },
+        {
+          "name": "_reserve1",
+          "type": "uint112",
+          "internalType": "uint112"
+        },
+        {
+          "name": "_blockTimestampLast",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "setReserves",
+      "inputs": [
+        {
+          "name": "_reserve0",
+          "type": "uint112",
+          "internalType": "uint112"
+        },
+        {
+          "name": "_reserve1",
+          "type": "uint112",
+          "internalType": "uint112"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "token0",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "token1",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "event",
+      "name": "Sync",
+      "inputs": [
+        {
+          "name": "reserve0",
+          "type": "uint112",
+          "indexed": false,
+          "internalType": "uint112"
+        },
+        {
+          "name": "reserve1",
+          "type": "uint112",
+          "indexed": false,
+          "internalType": "uint112"
+        }
+      ],
+      "anonymous": false
+    }
+  ],
+  "bytecode": {
+    "object": "0x60c060405234801561000f575f5ffd5b5060405161066f38038061066f83398181016040528101906100319190610217565b8373ffffffffffffffffffffffffffffffffffffffff1660808173ffffffffffffffffffffffffffffffffffffffff16815250508273ffffffffffffffffffffffffffffffffffffffff1660a08173ffffffffffffffffffffffffffffffffffffffff16815250506100a982826100b260201b60201c565b505050506102b1565b815f5f6101000a8154816dffffffffffffffffffffffffffff02191690836dffffffffffffffffffffffffffff160217905550805f600e6101000a8154816dffffffffffffffffffffffffffff02191690836dffffffffffffffffffffffffffff160217905550425f601c6101000a81548163ffffffff021916908363ffffffff1602179055507f1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1828260405161016a92919061028a565b60405180910390a15050565b5f5ffd5b5f73ffffffffffffffffffffffffffffffffffffffff82169050919050565b5f6101a38261017a565b9050919050565b6101b381610199565b81146101bd575f5ffd5b50565b5f815190506101ce816101aa565b92915050565b5f6dffffffffffffffffffffffffffff82169050919050565b6101f6816101d4565b8114610200575f5ffd5b50565b5f81519050610211816101ed565b92915050565b5f5f5f5f6080858703121561022f5761022e610176565b5b5f61023c878288016101c0565b945050602061024d878288016101c0565b935050604061025e87828801610203565b925050606061026f87828801610203565b91505092959194509250565b610284816101d4565b82525050565b5f60408201905061029d5f83018561027b565b6102aa602083018461027b565b9392505050565b60805160a05161039d6102d25f395f61015101525f61011f015261039d5ff3fe608060405234801561000f575f5ffd5b506004361061004a575f3560e01c80630902f1ac1461004e5780630dfe16811461006e57806375ea5f2e1461008c578063d21220a7146100a8575b5f5ffd5b6100566100c6565b6040516100659392919061027d565b60405180910390f35b61007661011d565b60405161008391906102f1565b60405180910390f35b6100a660048036038101906100a19190610338565b610141565b005b6100b061014f565b6040516100bd91906102f1565b60405180910390f35b5f5f5f5f5f9054906101000a90046dffffffffffffffffffffffffffff165f600e9054906101000a90046dffffffffffffffffffffffffffff165f601c9054906101000a900463ffffffff16925092509250909192565b7f000000000000000000000000000000000000000000000000000000000000000081565b61014b8282610173565b5050565b7f000000000000000000000000000000000000000000000000000000000000000081565b815f5f6101000a8154816dffffffffffffffffffffffffffff02191690836dffffffffffffffffffffffffffff160217905550805f600e6101000a8154816dffffffffffffffffffffffffffff02191690836dffffffffffffffffffffffffffff160217905550425f601c6101000a81548163ffffffff021916908363ffffffff1602179055507f1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1828260405161022b929190610376565b60405180910390a15050565b5f6dffffffffffffffffffffffffffff82169050919050565b61025981610237565b82525050565b5f63ffffffff82169050919050565b6102778161025f565b82525050565b5f6060820190506102905f830186610250565b61029d6020830185610250565b6102aa604083018461026e565b949350505050565b5f73ffffffffffffffffffffffffffffffffffffffff82169050919050565b5f6102db826102b2565b9050919050565b6102eb816102d1565b82525050565b5f6020820190506103045f8301846102e2565b92915050565b5f5ffd5b61031781610237565b8114610321575f5ffd5b50565b5f813590506103328161030e565b92915050565b5f5f6040838503121561034e5761034d61030a565b5b5f61035b85828601610324565b925050602061036c85828601610324565b9150509250929050565b5f6040820190506103895f830185610250565b6103966020830184610250565b939250505056"
+  }
+}

@@ -15,3 +15,16 @@ export function createLinkCoinbaseCandle(candle) {
   link.title = 'Open Market in Coinbase Advanced Trade';
   return link;
 }
+
+export function createLinkEthersSpotPrice(spotPrice) {
+  const link = document.createElement('a');
+  link.href = spotPrice.transactionHash
+    ? `https://etherscan.io/tx/${spotPrice.transactionHash}`
+    : `https://etherscan.io/block/${spotPrice.blockNumber}`;
+  link.text = `${spotPrice.baseToken}/${spotPrice.quoteToken} @ ${spotPrice.price} (${spotPrice.source}, block ${spotPrice.blockNumber}) - View on Etherscan`;
+  link.target = '_blank';
+  link.title = spotPrice.transactionHash
+    ? 'Open the Sync transaction on Etherscan'
+    : 'Open the snapshot block on Etherscan';
+  return link;
+}

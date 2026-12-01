@@ -8,15 +8,20 @@ import {
   startCoinbaseWiremock,
   useCoinbaseWiremock,
 } from './support/coinbase-stubs';
+import { startEthersUpstream } from './support/ethers-anvil';
 
 describe('AppController (e2e)', () => {
   let app: INestApplication<App>;
   let wiremock: StartedWiremockContainer;
   let restoreEnv: () => void;
+  let ethers: { stop: () => Promise<void> };
 
-  // AppModule's Coinbase clients call their APIs at boot; keep them off the network.
+  // AppModule's SDK clients call their upstreams at boot; keep them off the network.
   beforeAll(async () => {
-    wiremock = await startCoinbaseWiremock();
+    [wiremock, ethers] = await Promise.all([
+      startCoinbaseWiremock(),
+      startEthersUpstream(),
+    ]);
     restoreEnv = useCoinbaseWiremock(wiremock);
   }, 120_000);
 
@@ -42,6 +47,6 @@ describe('AppController (e2e)', () => {
 
   afterAll(async () => {
     restoreEnv?.();
-    await wiremock?.stop();
+    await Promise.allSettled([wiremock?.stop(), ethers?.stop()]);
   });
 });
