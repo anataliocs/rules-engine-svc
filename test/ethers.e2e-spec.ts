@@ -8,8 +8,9 @@ import {
   EthersSdkService,
   RECONNECT_BASE_DELAY_MS,
 } from '../src/etherssdk/ethers.sdk.service';
-import { SpotPrice } from '../src/ethers/dto/spot-price';
+import { SpotPriceWithQuotes } from '../src/ethers/dto/execution-quote';
 import { USDC_WETH } from '../src/ethers/ethers.service';
+import { SWAP_GAS_UNITS, TICKET_SIZES } from '../src/ethers/execution-quotes';
 import EthersSseController, {
   SPOT_PRICE_RETRY_BASE_MS,
 } from '../src/ethers/ethers.sse.controller';
@@ -36,7 +37,7 @@ const SSE_PATH = '/ethers/sse/eth-usdc-price/';
 /** Worst case from a dropped socket to a resubscribed stream, with margin. */
 const RECOVERY_MS = (RECONNECT_BASE_DELAY_MS + SPOT_PRICE_RETRY_BASE_MS) * 3;
 
-const idOf = (event: MessageEvent<SpotPrice>): number =>
+const idOf = (event: MessageEvent<SpotPriceWithQuotes>): number =>
   (event as unknown as { id: number }).id;
 
 /** Polls `check` until it returns true (real timers). */
@@ -99,8 +100,8 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
     const held: Subscription[] = [];
 
     /** Subscribes to the stream for the rest of the test, collecting events. */
-    function collect(): MessageEvent<SpotPrice>[] {
-      const events: MessageEvent<SpotPrice>[] = [];
+    function collect(): MessageEvent<SpotPriceWithQuotes>[] {
+      const events: MessageEvent<SpotPriceWithQuotes>[] = [];
       held.push(sse.ethUsdcPrice().subscribe((e) => events.push(e)));
       return events;
     }
@@ -155,7 +156,37 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
         blockNumber: block,
         transactionHash: null,
         logIndex: null,
+        lpFeeBps: 30,
       });
+    });
+
+    it("quotes each ticket size with the constant product, the 0.3% fee and the node's gas price", async () => {
+      const event = await firstValueFrom(sse.ethUsdcPrice());
+      const { gas, quotes } = event.data;
+
+      // eth_gasPrice from anvil, not a hard-coded value.
+      expect(BigInt(gas.gasPriceWei)).toBeGreaterThan(0n);
+      expect(gas.gasUnits).toBe(Number(SWAP_GAS_UNITS));
+      expect(gas.costWei).toBe(
+        (BigInt(gas.gasPriceWei) * SWAP_GAS_UNITS).toString(),
+      );
+      expect(quotes.map((q) => `${q.side}:${q.notional}`)).toEqual(
+        TICKET_SIZES.flatMap((n) => [`buy:${n}`, `sell:${n}`]),
+      );
+      // Recorded reserves: buying 10 USDC of WETH costs the fee plus ~0 impact.
+      expect(quotes[0]).toMatchObject({
+        side: 'buy',
+        amountIn: '10.000000',
+        amountOut: '0.005980311806399071',
+        executionPrice: '1672.153614',
+        slippageBps: '30.10',
+      });
+      for (const q of quotes) {
+        expect(Number(q.slippageBps)).toBeGreaterThanOrEqual(30);
+        expect(Number(q.allInSlippageBps)).toBeGreaterThan(
+          Number(q.slippageBps),
+        );
+      }
     });
 
     it('pushes the spot price from an on-chain Sync event', async () => {
@@ -177,11 +208,18 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
       });
     });
 
-    it('emits only when the price changes', async () => {
+    it('emits only when the reserves change, including liquidity changes at the same price', async () => {
       const events = collect();
       await waitFor(() => events.length === 1);
 
-      // Both reserves doubled: liquidity added, same price -> suppressed.
+      // Same reserves again -> suppressed.
+      await setReserves(
+        anvil,
+        pair,
+        RECORDED_RESERVES.reserve0,
+        RECORDED_RESERVES.reserve1,
+      );
+      // Both reserves doubled: same price, but deeper, so the quotes move.
       await setReserves(
         anvil,
         pair,
@@ -189,12 +227,16 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
         RECORDED_RESERVES.reserve1 * 2n,
       );
       await setReserves(anvil, pair, usdc(1700.5), weth(1));
-      await waitFor(() => events.length === 2);
+      await waitFor(() => events.length === 3);
 
       expect(events.map((e) => [idOf(e), e.data.price])).toEqual([
         [0, RECORDED_PRICE],
-        [1, '1700.500000'],
+        [1, RECORDED_PRICE],
+        [2, '1700.500000'],
       ]);
+      const buy1000 = (e: (typeof events)[number]) =>
+        Number(e.data.quotes[TICKET_SIZES.length * 2 - 2].slippageBps);
+      expect(buy1000(events[1])).toBeLessThan(buy1000(events[0]));
     });
 
     it(`GET ${SSE_PATH} streams text/event-stream frames over HTTP`, async () => {

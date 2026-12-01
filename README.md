@@ -46,10 +46,10 @@ Plain HTML plus ES modules, with no build step. Open these from WebStorm
 (right-click → **Open in Browser**), which serves them on port 63342. That
 origin is allowed by CORS in `src/main.ts`.
 
-- `client/src/sse/coinbase/eth-usdc-price.html`: live price with the 24h change.
-- `client/src/sse/coinbase/eth-usd-candles.html`: the current candle's OHLCV
+- `client/src/sse/coinbase/coinbase-cex-advanced-trade-api-eth-usdc-price.html`: Coinbase CEX live price (Advanced Trade API) with the 24h change.
+- `client/src/sse/coinbase/coinbase-cex-exchange-api-eth-usd-candles.html`: Coinbase CEX candles (Exchange API), the current candle's OHLCV
   and a table of recent candles. The table updates the forming candle in place.
-- `client/src/sse/ethers/eth-usdc-price.html`: the on-chain spot price with
+- `client/src/sse/ethers/uniswap-v2-dex-onchain-ethers-eth-usdc-spot-price.html`: the Uniswap V2 DEX on-chain spot price with
   its block, its source (snapshot or `Sync` event), the pool's reserves, and
   Etherscan links.
 
@@ -126,10 +126,20 @@ The ethers feed has no polling. It follows the same layers:
    `price = (reserve0 / 10^6) / (reserve1 / 10^18)` is computed in bigint and
    rounded down to 6 decimals. It is the pool's mid-market price, before the
    0.3% swap fee.
+   Each event also carries **execution quotes** (`src/ethers/execution-quotes.ts`)
+   for ticket sizes of $10, $100, $200, $500 and $1000, as a buy (USDC in) and a
+   sell (the WETH worth the ticket at mid). Each quote uses Uniswap V2's
+   `getAmountOut`: `out = in·997·rOut / (rIn·1000 + in·997)`. That is the constant
+   product after the 0.3% LP fee, rounded down like the router. Every quote has
+   the average fill price, its slippage vs mid in bps, and an all-in price that
+   also pays the estimated gas: `eth_gasPrice × 130,000 gas`, priced in USDC
+   at mid. The gas price is read once per block, asynchronously, in a
+   `concatMap`, so updates keep their on-chain order. If a read fails, the
+   last known price is used. The quotes themselves are in-memory bigint math.
 3. **SSE controller** (`src/ethers/ethers.sse.controller.ts`): builds the
    stream once with `sharedEventSseStream`. `retry` with backoff resubscribes
    after a disconnect, and the fresh snapshot fills the gap. Then come
-   `distinctUntilChanged(price)` and
+   `distinctUntilChanged(reserve0/reserve1)` (a liquidity change moves the quotes even at the same price) and
    `shareReplay({ bufferSize: 1, refCount: true })`, which give one
    `eth_subscribe` for all clients, removed when the last one leaves.
 

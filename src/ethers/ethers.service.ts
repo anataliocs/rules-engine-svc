@@ -1,11 +1,13 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { getAddress } from 'ethers';
-import { Observable } from 'rxjs';
+import { catchError, concatMap, EMPTY, from, Observable } from 'rxjs';
 import {
   EthersSdkService,
   SyncListener,
 } from '../etherssdk/ethers.sdk.service';
+import { SpotPriceWithQuotes } from './dto/execution-quote';
 import { SpotPrice } from './dto/spot-price';
+import { executionQuotes, formatPrice, Side } from './execution-quotes';
 
 export interface PairToken {
   symbol: string;
@@ -54,25 +56,24 @@ export function spotPrice(
   spec: PairSpec,
   decimals: number = SPOT_PRICE_DECIMALS,
 ): string {
-  const [base, quote] =
-    spec.base === 'token0'
-      ? [
-          { reserve: reserve0, ...spec.token0 },
-          { reserve: reserve1, ...spec.token1 },
-        ]
-      : [
-          { reserve: reserve1, ...spec.token1 },
-          { reserve: reserve0, ...spec.token0 },
-        ];
+  const { base, quote } = orient(reserve0, reserve1, spec);
   if (base.reserve === 0n) {
     throw new Error(`Pair has no ${base.symbol} liquidity`);
   }
-  const scaled =
-    (quote.reserve * 10n ** BigInt(base.decimals + decimals)) /
-    (base.reserve * 10n ** BigInt(quote.decimals));
-  const unit = 10n ** BigInt(decimals);
-  const fraction = (scaled % unit).toString().padStart(decimals, '0');
-  return decimals === 0 ? `${scaled}` : `${scaled / unit}.${fraction}`;
+  return formatPrice(quote.reserve, quote, base.reserve, base, decimals);
+}
+
+/** The pair's reserves as the priced (base) side and the quote side. */
+export function orient(
+  reserve0: bigint,
+  reserve1: bigint,
+  spec: PairSpec,
+): { base: Side; quote: Side } {
+  const side0 = { reserve: reserve0, ...spec.token0 };
+  const side1 = { reserve: reserve1, ...spec.token1 };
+  return spec.base === 'token0'
+    ? { base: side0, quote: side1 }
+    : { base: side1, quote: side0 };
 }
 
 /** True when `a` is a later point on chain than `b`. A snapshot (no log index) is the end of its block. */
@@ -85,6 +86,9 @@ function isAfter(a: SpotPrice, b: SpotPrice): boolean {
 export class EthersService implements OnModuleInit {
   private readonly logger = new Logger(EthersService.name);
   readonly pair: PairSpec = USDC_WETH;
+
+  /** Last gas price read, and the block of the update it was read for. */
+  private gas?: { blockNumber: number; gasPriceWei: bigint };
 
   constructor(private readonly ethersSdkService: EthersSdkService) {}
 
@@ -145,7 +149,48 @@ export class EthersService implements OnModuleInit {
     };
 
   /**
-   * For use by the SSE controller: the pair's spot price, pushed as it changes on chain.
+   * The current gas price, read at most once per block: several `Sync` logs
+   * in one block share one `eth_gasPrice`. If the read fails, the last known
+   * gas price is used; with none yet, it rejects.
+   */
+  readonly _getGasPriceWei = async (blockNumber: number): Promise<bigint> => {
+    if (this.gas && this.gas.blockNumber >= blockNumber) {
+      return this.gas.gasPriceWei;
+    }
+    try {
+      const gasPriceWei = await this.ethersSdkService.getGasPrice();
+      this.gas = { blockNumber, gasPriceWei };
+      return gasPriceWei;
+    } catch (err) {
+      if (!this.gas) throw err;
+      this.logger.warn(
+        `eth_gasPrice failed (${(err as Error).message}), using the one from block ${this.gas.blockNumber}`,
+      );
+      return this.gas.gasPriceWei;
+    }
+  };
+
+  /**
+   * Adds execution quotes to a `SpotPrice`: for each ticket size, what a buy
+   * and a sell would fill at against its reserves (constant product with the
+   * 0.3% LP fee), with and without the estimated gas. The gas price read is
+   * the only I/O; the quotes are in-memory bigint math.
+   */
+  readonly _withQuotes = async (
+    spot: SpotPrice,
+  ): Promise<SpotPriceWithQuotes> => {
+    const gasPriceWei = await this._getGasPriceWei(spot.blockNumber);
+    const { base, quote } = orient(
+      BigInt(spot.reserve0),
+      BigInt(spot.reserve1),
+      this.pair,
+    );
+    return { ...spot, ...executionQuotes(base, quote, gasPriceWei) };
+  };
+
+  /**
+   * For use by the SSE controller: the pair's spot price and execution
+   * quotes, pushed as the reserves change on chain.
    *
    * On subscribe, it subscribes to `Sync` logs first, then emits a
    * `getReserves` snapshot, so no update falls between the two. Afterwards it
@@ -153,11 +198,32 @@ export class EthersService implements OnModuleInit {
    * emitted position on chain is dropped, so a snapshot that resolves after a
    * newer `Sync` cannot roll the price back.
    *
-   * Errors when the WebSocket disconnects or the snapshot fails. Resubscribe
-   * (see `sharedEventSseStream`) to get a fresh snapshot and subscription.
-   * A `Sync` log that fails to map is logged and skipped.
+   * Each `SpotPrice` then gets its quotes (`_withQuotes`) asynchronously,
+   * one at a time with `concatMap`, so updates keep their on-chain order and
+   * nothing blocks the event loop while the gas price is read.
+   *
+   * Errors when the WebSocket disconnects or the snapshot (or its quotes)
+   * fails. Resubscribe (see `sharedEventSseStream`) to get a fresh snapshot
+   * and subscription. A `Sync` log that fails to map is logged and skipped.
    */
-  subscribeToSpotPriceForSse(): Observable<SpotPrice> {
+  subscribeToSpotPriceForSse(): Observable<SpotPriceWithQuotes> {
+    return this.spotPrices().pipe(
+      concatMap((spot) =>
+        from(this._withQuotes(spot)).pipe(
+          catchError((err: Error) => {
+            if (spot.source === 'getReserves') throw err;
+            this.logger.warn(
+              `Skipped quotes for Sync log ${spot.transactionHash}#${spot.logIndex}: ${err.message}`,
+            );
+            return EMPTY;
+          }),
+        ),
+      ),
+    );
+  }
+
+  /** Snapshot, then one `SpotPrice` per newer `Sync` log. */
+  private spotPrices(): Observable<SpotPrice> {
     return new Observable<SpotPrice>((subscriber) => {
       let last: SpotPrice | undefined;
       const emit = (price: SpotPrice) => {

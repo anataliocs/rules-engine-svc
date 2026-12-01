@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <script type="module" src="js/sseEthUsdcSpotPrice.js"></script>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.colors.min.css">
+  <title>Uniswap V2 DEX · On-chain (ethers.js v6 SDK): ETH/USDC Spot Price</title>
+  <style>
+    #price { font-size: 2.25rem; font-weight: 700; font-variant-numeric: tabular-nums; margin: 0; }
+    #price[data-direction="up"] { color: var(--pico-color-jade-450); }
+    #price[data-direction="down"] { color: var(--pico-color-red-450); }
+    #messages { overflow-wrap: anywhere; }
+    #quotes td, #quotes th { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+    #quotes td:first-child, #quotes th:first-child { text-align: left; }
+    #quotes .buy { color: var(--pico-color-jade-450); }
+    #quotes .sell { color: var(--pico-color-red-450); }
+  </style>
+</head>
+<body class="pico-background-pumpkin-850">
+<hgroup>
+  <header class="container-fluid pico-background-pumpkin-550">
+    <nav>
+      <ul>
+        <li>Uniswap V2 (DEX) · Ethereum mainnet · ethers.js v6 SDK over WebSocket RPC</li>
+      </ul>
+      <ul>
+        <li><a href="http://127.0.0.1:3000/ethers/sse/eth-usdc-price/" target="_blank">Event Source:
+          http://127.0.0.1:3000/ethers/sse/eth-usdc-price/</a></li>
+      </ul>
+    </nav>
+    <hr />
+  </header>
+</hgroup>
+<main class="container">
+  <h4>Uniswap V2 DEX · On-chain (ethers.js v6 SDK): ETH/USDC Spot Price</h4>
+  <p>On-chain price from the Uniswap V2 USDC/WETH pool, a decentralized exchange (DEX) on Ethereum mainnet: derived from the pair
+    contract's reserves, pushed on every <code>Sync</code> event (after a <code>getReserves()</code> snapshot) by the
+    <code>ethers</code> v6 SDK's <code>WebSocketProvider</code>, streamed by Nest.js Server Sent Events (RxJS) to an EventSource client.</p>
+
+  <div class="grid">
+    <div>
+      <article>
+        <strong>Emitted Events - Uniswap V2 DEX On-chain Sync Price Changes</strong>
+        <p>
+          <ins id="connection-status"></ins>
+        </p>
+        <progress id="progress-bar"></progress>
+        <article id="messages"></article>
+      </article>
+      <button id="close-connection-button">Close Stream</button>
+    </div>
+    <div>
+      <article>
+        <strong>ETH / USDC · Uniswap V2 DEX spot (mid-market)</strong>
+        <p id="price">—</p>
+        <small><span id="source"></span> · Block <span id="block">—</span> · Updated <span id="updated">—</span></small>
+        <p><small>Pair <code id="pair"></code></small></p>
+        <p><small>Reserves: <span id="reserves">—</span></small></p>
+      </article>
+      <article>
+        <strong>Uniswap V2 DEX execution price by ticket size</strong>
+        <p><small>
+          Constant product <code>x·y=k</code> after the <span id="lp-fee">0.3%</span> LP fee, against the reserves above.
+          Gas: <span id="gas-price">—</span> gwei × <span id="gas-units">—</span> ≈ <span id="gas-cost">—</span> USDC per swap.
+        </small></p>
+        <div class="overflow-auto">
+          <table id="quotes" class="striped">
+            <thead>
+              <tr>
+                <th scope="col">Size</th>
+                <th scope="col">Buy ETH</th>
+                <th scope="col">Slip</th>
+                <th scope="col">All-in</th>
+                <th scope="col">Sell ETH</th>
+                <th scope="col">Slip</th>
+                <th scope="col">All-in</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <small>Slip: vs spot in bps, including the LP fee and price impact. All-in: the effective price after paying gas.</small>
+      </article>
+    </div>
+  </div>
+</main>
+<footer class="container-fluid">
+  <hr />
+  <article>Server Sent Events Demo</article>
+</footer>
+</body>
+</html>

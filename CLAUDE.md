@@ -55,7 +55,7 @@ src/<name>/<name>.service.ts          # domain service: SDK → DTO → Observab
 src/<name>/<name>.sse.controller.ts   # @Sse endpoints
 src/<name>/<name>.module.ts           # imports <Name>SdkModule.registerAsync(...) from ConfigService
 scripts/<name>/sse-curl.sh            # curl client
-client/src/sse/<name>/<page>.html     # thin client page
+client/src/sse/<name>/<page>.html     # thin client page, named <venue>-<cex|dex>-<api/sdk>-<pair>-<feed>.html
 client/src/sse/<name>/js/<page>.js    # page script using SSEConnect
 client/src/sse/common/sseConnect.js   # shared EventSource wrapper (reference copy; don't fork)
 client/util/utils.js                  # createLink<Name>(data) link builders
@@ -127,7 +127,7 @@ layers, with these differences (reference: `src/ethers/`):
   `cdn.jsdelivr.net/npm/@picocss/pico@2.0.6`.
 - Keep the reference markup ids: `#connection-status`, `#progress-bar`, `#messages`, `#close-connection-button`.
   The layout is `div.grid`: the event log on the left, the feed-specific view on the
-  right. Copy `client/src/sse/coinbase/eth-usdc-price.html` as the template.
+  right. Copy `client/src/sse/coinbase/coinbase-cex-advanced-trade-api-eth-usdc-price.html` as the template.
 - Page JS: `new SSEConnect(url, createLink<Name>)`. Put any extra UI in an
   additional `eventSource.eventSource.addEventListener('message', ...)` rather
   than changing `sseConnect.js`.

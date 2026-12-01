@@ -7,6 +7,7 @@ import {
   SyncLog,
 } from '../etherssdk/ethers.sdk.service';
 import { SpotPrice } from './dto/spot-price';
+import { SWAP_GAS_UNITS, TICKET_SIZES } from './execution-quotes';
 import {
   EthersService,
   spotPrice,
@@ -25,6 +26,7 @@ const usdc = (n: number) => BigInt(n) * 10n ** 6n;
 const weth = (n: number) => BigInt(n) * 10n ** 18n;
 
 const BLOCK = 26531503;
+const GAS_PRICE = 2n * 10n ** 9n; // 2 gwei
 
 /**
  * In-memory stand-in for `EthersSdkService`: `sync()` plays a `Sync` log to
@@ -41,6 +43,7 @@ class FakeEthersSdk {
 
   getTokens = jest.fn(() => Promise.resolve(this.tokens));
   getBlockNumber = jest.fn(() => Promise.resolve(BLOCK));
+  getGasPrice = jest.fn(() => Promise.resolve(GAS_PRICE));
   getReserves = jest.fn((): Promise<PairReserves> =>
     Promise.resolve({ reserve0: R0, reserve1: R1, blockTimestampLast: 0 }),
   );
@@ -143,7 +146,103 @@ describe('EthersSseController', () => {
       transactionHash: null,
       logIndex: null,
       timestamp: expect.any(String) as string,
+      lpFeeBps: 30,
+      gas: {
+        gasPriceWei: GAS_PRICE.toString(),
+        gasUnits: Number(SWAP_GAS_UNITS),
+        costWei: (GAS_PRICE * SWAP_GAS_UNITS).toString(),
+        // 0.00026 ETH at 1667.135151
+        cost: '0.433455',
+      },
+      quotes: expect.any(Array) as unknown[],
     });
+    expect(event.data.quotes).toHaveLength(TICKET_SIZES.length * 2);
+    expect(event.data.quotes[0]).toEqual({
+      side: 'buy',
+      notional: '10',
+      tokenIn: 'USDC',
+      amountIn: '10.000000',
+      tokenOut: 'WETH',
+      amountOut: '0.005980311806399071',
+      executionPrice: '1672.153614',
+      lpFee: '0.030000',
+      slippageBps: '30.10',
+      allInPrice: '1744.633948',
+      allInSlippageBps: '464.86',
+    });
+  });
+
+  it("reads the gas price once per block and reuses it for the block's other Sync logs", async () => {
+    const events = firstValueFrom(
+      controller.ethUsdcPrice().pipe(take(4), toArray()),
+    );
+    await jest.advanceTimersByTimeAsync(0);
+
+    sdk.getGasPrice.mockResolvedValue(3n * 10n ** 9n);
+    sdk.sync(usdc(2000), weth(1), { blockNumber: BLOCK + 1, logIndex: 0 });
+    sdk.sync(usdc(2001), weth(1), { blockNumber: BLOCK + 1, logIndex: 1 });
+    sdk.getGasPrice.mockResolvedValue(4n * 10n ** 9n);
+    sdk.sync(usdc(2002), weth(1), { blockNumber: BLOCK + 2 });
+
+    const gas = (await events).map((e) => e.data.gas.gasPriceWei);
+    expect(gas).toEqual([
+      '2000000000',
+      '3000000000',
+      '3000000000',
+      '4000000000',
+    ]);
+    expect(sdk.getGasPrice).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the last gas price when a read fails', async () => {
+    const events = firstValueFrom(
+      controller.ethUsdcPrice().pipe(take(2), toArray()),
+    );
+    await jest.advanceTimersByTimeAsync(0);
+
+    sdk.getGasPrice.mockRejectedValueOnce(new Error('rate limited'));
+    sdk.sync(usdc(2000), weth(1), { blockNumber: BLOCK + 1 });
+
+    const [, sync] = await events;
+    expect(sync.data.price).toBe('2000.000000');
+    expect(sync.data.gas.gasPriceWei).toBe(GAS_PRICE.toString());
+  });
+
+  it('skips a Sync log it cannot quote and keeps streaming in order', async () => {
+    // No gas price known yet: the snapshot is still in flight.
+    let releaseSnapshot!: () => void;
+    sdk.getReserves.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseSnapshot = () =>
+            resolve({ reserve0: R0, reserve1: R1, blockTimestampLast: 0 });
+        }),
+    );
+    sdk.getGasPrice.mockRejectedValueOnce(new Error('rate limited'));
+    const events = firstValueFrom(
+      controller.ethUsdcPrice().pipe(take(2), toArray()),
+    );
+    await jest.advanceTimersByTimeAsync(0);
+
+    sdk.sync(usdc(1000), weth(1), { blockNumber: BLOCK + 1 }); // can't quote: skipped
+    sdk.sync(usdc(2000), weth(1), { blockNumber: BLOCK + 2 });
+    sdk.sync(usdc(2001), weth(1), { blockNumber: BLOCK + 3 });
+    releaseSnapshot(); // older than the Syncs: dropped
+
+    expect((await events).map(({ data }) => data.price)).toEqual([
+      '2000.000000',
+      '2001.000000',
+    ]);
+  });
+
+  it('retries the snapshot when its gas price cannot be read', async () => {
+    sdk.getGasPrice.mockRejectedValueOnce(new Error('rate limited'));
+    const event = firstValueFrom(controller.ethUsdcPrice());
+
+    await jest.advanceTimersByTimeAsync(SPOT_PRICE_RETRY_BASE_MS);
+
+    expect((await event).data.gas.gasPriceWei).toBe(GAS_PRICE.toString());
+    expect(sdk.getReserves).toHaveBeenCalledTimes(2);
   });
 
   it('subscribes to Sync before taking the snapshot, so no update falls between them', async () => {
@@ -154,7 +253,7 @@ describe('EthersSseController', () => {
     );
   });
 
-  it('pushes a SpotPrice for each Sync log, skipping unchanged prices', async () => {
+  it('pushes a SpotPrice for each Sync log, skipping unchanged reserves', async () => {
     const events = firstValueFrom(
       controller.ethUsdcPrice().pipe(take(3), toArray()),
     );
@@ -164,7 +263,7 @@ describe('EthersSseController', () => {
       blockNumber: BLOCK + 1,
       transactionHash: '0x01',
     });
-    sdk.sync(usdc(4000), weth(2), { blockNumber: BLOCK + 2 }); // same price -> skipped
+    sdk.sync(usdc(2000), weth(1), { blockNumber: BLOCK + 2 }); // same reserves -> skipped
     sdk.sync(usdc(2001), weth(1), { blockNumber: BLOCK + 3, logIndex: 7 });
 
     const [snapshot, first, second] = await events;
@@ -183,6 +282,25 @@ describe('EthersSseController', () => {
       '2001.000000',
       7,
     ]);
+  });
+
+  it('pushes a liquidity change at the same price, since it moves the quotes', async () => {
+    const events = firstValueFrom(
+      controller.ethUsdcPrice().pipe(take(3), toArray()),
+    );
+    await jest.advanceTimersByTimeAsync(0);
+
+    sdk.sync(usdc(2000), weth(1), { blockNumber: BLOCK + 1 });
+    sdk.sync(usdc(4000), weth(2), { blockNumber: BLOCK + 2 }); // 2x depth
+
+    const [, shallow, deep] = await events;
+    expect(deep.data.price).toBe(shallow.data.price);
+    const buy1000 = (e: typeof deep) =>
+      Number(
+        e.data.quotes.find((q) => q.side === 'buy' && q.notional === '1000')!
+          .slippageBps,
+      );
+    expect(buy1000(deep)).toBeLessThan(buy1000(shallow));
   });
 
   it('drops Sync logs at or before the snapshot block, so the price never rolls back', async () => {
@@ -237,6 +355,7 @@ describe('EthersSseController', () => {
       .subscribe(({ data }) => seen.push(data.price));
     await jest.advanceTimersByTimeAsync(0);
     sdk.sync(usdc(2000), weth(1));
+    await jest.advanceTimersByTimeAsync(0); // quotes are added asynchronously
 
     const late = await firstValueFrom(controller.ethUsdcPrice());
 
@@ -281,6 +400,7 @@ describe('EthersSseController', () => {
 
     await jest.advanceTimersByTimeAsync(1);
     sdk.sync(usdc(2100), weth(1), { blockNumber: BLOCK + 6 });
+    await jest.advanceTimersByTimeAsync(0);
 
     expect(sdk.onSync).toHaveBeenCalledTimes(2);
     expect(events.map((e) => [e.source, e.price])).toEqual([

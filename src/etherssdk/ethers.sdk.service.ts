@@ -158,6 +158,15 @@ export class EthersSdkService
   }
 
   /**
+   * The node's suggested gas price in wei (`eth_gasPrice`: base fee plus a
+   * priority tip). One request, unlike `getFeeData()`.
+   */
+  async getGasPrice(): Promise<bigint> {
+    this.checkServerStarted();
+    return BigInt((await this._rpcServer.send('eth_gasPrice', [])) as string);
+  }
+
+  /**
    * Calls `listener` for every `Sync` log the pair emits, via one
    * `eth_subscribe("logs")` shared by all listeners.
    * The subscription ends when the socket closes (see `onDisconnect`).

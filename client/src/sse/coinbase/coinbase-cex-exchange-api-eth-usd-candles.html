@@ -7,7 +7,7 @@
   <meta name="color-scheme" content="light dark">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.min.css">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.colors.min.css">
-  <title>Coinbase API with SSE: ETH-USD Candles</title>
+  <title>Coinbase CEX · Exchange API (coinbase-api SDK): ETH-USD Candles</title>
   <style>
     #close { font-size: 2.25rem; font-weight: 700; font-variant-numeric: tabular-nums; margin: 0; }
     #close[data-direction="up"], tr[data-direction="up"] td:nth-child(5) { color: var(--pico-color-jade-450); }
@@ -24,7 +24,7 @@
   <header class="container-fluid pico-background-azure-550">
     <nav>
       <ul>
-        <li>Coinbase</li>
+        <li>Coinbase (CEX) · Exchange REST API · coinbase-api SDK</li>
       </ul>
       <ul>
         <li><a href="http://127.0.0.1:3000/coinbase/sse/eth-usd-candles/" target="_blank">Event Source:
@@ -35,13 +35,15 @@
   </header>
 </hgroup>
 <main class="container">
-  <h4>Coinbase API with SSE: ETH-USD OHLCV Candles</h4>
-  <p>Nest.js Server Sent Events with RxJS Observables with EventSource Client</p>
+  <h4>Coinbase CEX · Exchange API (coinbase-api SDK): ETH-USD OHLCV Candles</h4>
+  <p>Off-chain OHLCV candles from the Coinbase centralized exchange (CEX), polled every 5&nbsp;s from the Exchange REST API
+    (<code>GET api.exchange.coinbase.com/products/ETH-USD/candles</code>) with the <code>coinbase-api</code> SDK's
+    <code>CBExchangeClient.getProductCandles()</code>, streamed by Nest.js Server Sent Events (RxJS) to an EventSource client.</p>
 
   <div class="grid">
     <div>
       <article>
-        <strong>Emitted Events - ETH-USD Candle Updates</strong>
+        <strong>Emitted Events - Coinbase CEX ETH-USD Candle Updates</strong>
         <p>
           <ins id="connection-status"></ins>
         </p>
@@ -52,7 +54,7 @@
     </div>
     <div>
       <article>
-        <strong>ETH / USD</strong> · <small id="candle-start">—</small>
+        <strong>ETH / USD · Coinbase CEX candle</strong> · <small id="candle-start">—</small>
         <p id="close">—</p>
         <table id="ohlcv">
           <tbody>
@@ -62,7 +64,7 @@
         </table>
       </article>
       <article>
-        <strong>Recent Candles</strong>
+        <strong>Recent Coinbase CEX Candles</strong>
         <div class="table-scroll">
           <table>
             <thead>
