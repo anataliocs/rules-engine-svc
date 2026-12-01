@@ -9,6 +9,7 @@ Uniswap events, and pushes both to clients as reactive, non-blocking [RxJS](http
 | ETH-USDC price | `GET /coinbase/sse/eth-usdc-price/` | Advanced Trade API: `GET api.coinbase.com/api/v3/brokerage/market/products/{id}` | the price changes |
 | ETH-USD 1-minute OHLCV candles | `GET /coinbase/sse/eth-usd-candles/` | Exchange API: `GET api.exchange.coinbase.com/products/{id}/candles` | any OHLCV value of the newest candle changes |
 | ETH/USDC on-chain spot price | `GET /ethers/sse/eth-usdc-price/` | Ethereum WebSocket JSON-RPC: the Uniswap V2 USDC/WETH pair's `Sync` events (`eth_subscribe`) | the pool's reserve ratio changes on chain (pushed, not polled) |
+| ETH/USDC Uniswap V3 spot price, liquidity range and execution quotes | `GET /ethers/sse/uniswap-v3/eth-usdc-price/` | Ethereum WebSocket JSON-RPC: the Uniswap V3 USDC/WETH 0.05% pool's `slot0()`, ticks and `Swap`/`Mint`/`Burn` events | the pool's price, in-range liquidity or liquidity range changes on chain (pushed) |
 
 The Coinbase endpoints are public market data, so no Coinbase account or API
 key is needed. The on-chain feed defaults to a public, keyless WebSocket RPC
@@ -25,6 +26,7 @@ pnpm start:dev                          # http://127.0.0.1:3000
 ./scripts/coinbase/sse-curl.sh          # stream ETH-USDC prices in the terminal
 ./scripts/coinbase/sse-candles-curl.sh  # stream ETH-USD candles in the terminal
 ./scripts/ethers/sse-curl.sh            # stream the on-chain ETH/USDC spot price
+./scripts/ethers/sse-uniswap-v3-curl.sh # stream the Uniswap V3 price, range and quotes
 ```
 
 Example events:
@@ -52,6 +54,10 @@ origin is allowed by CORS in `src/main.ts`.
 - `client/src/sse/ethers/uniswap-v2-dex-onchain-ethers-eth-usdc-spot-price.html`: the Uniswap V2 DEX on-chain spot price with
   its block, its source (snapshot or `Sync` event), the pool's reserves, and
   Etherscan links.
+- `client/src/sse/ethers/uniswap-v3-dex-onchain-ethers-eth-usdc-spot-price.html`: the Uniswap V3 DEX exact mid price,
+  `sqrtPriceX96`, tick and in-range liquidity, the mid price placed inside its
+  liquidity range and tick-spacing bucket, and an execution table per ticket
+  size (Δ from spot, LP fee, price impact, all-in price and what leaves the wallet).
 
 Each page uses the shared `client/src/sse/common/sseConnect.js` `EventSource`
 wrapper, and the browser reconnects on its own if the server restarts.
@@ -66,8 +72,8 @@ flowchart LR
         sdkE["CoinbaseExchangeSdkService<br/>(CBExchangeClient)"]
         svc["CoinbaseService<br/>SDK response → DTO"]
         ctl["CoinbaseSseController<br/>one shared stream per topic"]
-        sdkW["EthersSdkService<br/>(WebSocketProvider + pair Contract)"]
-        esvc["EthersService<br/>reserves → SpotPrice"]
+        sdkW["EthersSdkService<br/>(WebSocketProvider + V2 pair + V3 pool Contracts)"]
+        esvc["EthersService<br/>reserves / slot0 → spot price + quotes"]
         ectl["EthersSseController<br/>one shared push stream"]
         sdkA --> svc
         sdkE --> svc
@@ -76,7 +82,7 @@ flowchart LR
     end
     cbA["api.coinbase.com"] --> sdkA
     cbE["api.exchange.coinbase.com"] --> sdkE
-    eth["Ethereum node (wss)<br/>Uniswap V2 USDC/WETH Sync"] -- "eth_subscribe logs" --> sdkW
+    eth["Ethereum node (wss)<br/>Uniswap V2 Sync, V3 Swap/Mint/Burn"] -- "eth_subscribe logs" --> sdkW
     ctl -- "text/event-stream" --> curl["curl scripts"]
     ctl -- "text/event-stream" --> html["HTML thin clients"]
     ectl -- "text/event-stream" --> curl
@@ -142,6 +148,51 @@ The ethers feed has no polling. It follows the same layers:
    `distinctUntilChanged(reserve0/reserve1)` (a liquidity change moves the quotes even at the same price) and
    `shareReplay({ bufferSize: 1, refCount: true })`, which give one
    `eth_subscribe` for all clients, removed when the last one leaves.
+
+### Uniswap V3: concentrated liquidity, simulated tick by tick
+
+`GET /ethers/sse/uniswap-v3/eth-usdc-price/` uses the same layers, the same
+WebSocket and the same `EthersService`, against the USDC/WETH 0.05% pool
+(`ETHERS_V3_POOL_ADDRESS`):
+
+1. **SDK** (`src/etherssdk/ethers.sdk.service.ts`): a second `Contract` for
+   the pool: `slot0()`, `liquidity()`, `fee()`, `tickSpacing()`,
+   `tickBitmap(word)`, `ticks(tick)`, and `onSwap` / `onLiquidityChange`
+   (`Mint` + `Burn`). Listeners for both pools share one registry, which is
+   dropped when the socket closes, like `Sync`.
+2. **Domain service**: checks at startup that the pool holds USDC/WETH and
+   reads its fee tier and tick spacing. On subscribe it registers `Swap`,
+   `Mint` and `Burn` first, then hydrates from `slot0()` + `liquidity()` pinned
+   to the latest block. Each `Swap` log carries the new `sqrtPriceX96`, `tick`
+   and in-range `liquidity`. A `Mint` or `Burn` can change initialized ticks
+   and the in-range liquidity without a `Swap`, so it drops the tick cache and
+   re-reads `slot0()` at its block. Each event has:
+   - `price`: the exact mid, `2^192 / sqrtPriceX96² · 10^(18−6)` in bigint,
+     rounded down to 6 decimals;
+   - `tickRange`: the tick-spacing bucket holding the price, and
+     `liquidityRange`: the nearest initialized ticks around it, where `L` is
+     constant. Both carry their ticks and the prices at their ends;
+   - execution quotes per ticket size. `src/ethers/uniswap-v3-math.ts` ports
+     `TickMath`, `SqrtPriceMath`, `SwapMath` and the pool's swap loop
+     (including the word-by-word bitmap walk) to bigint, so a quote crosses
+     ticks exactly as the contract would. The unit tests check it against
+     mainnet QuoterV2 outputs recorded at one block, to the wei
+     (`src/ethers/__fixtures__/`).
+
+   Tick state is loaded on demand: the bitmap words around the price in
+   parallel, then any word or tick a quote reports missing (`MissingTickData`),
+   pinned to the update's block and cached until the next `Mint`/`Burn`.
+3. **SSE controller**: `sharedEventSseStream` keyed on `sqrtPriceX96`,
+   `liquidity` and the liquidity range ticks.
+
+Both feeds' quotes come from one builder (`buildExecutionQuotes` in
+`src/ethers/execution-quotes.ts`), which splits each quote into how it
+differs from spot: `spotDelta` (exec − spot), `lpFee`, `priceImpactBps`
+(the curve alone: net-of-fee input vs spot), `slippageBps` (fee + impact),
+`allInPrice`/`allInSlippageBps` (with gas), and `allInAmount` (what a buy
+costs in total, or what a sell nets). Gas is `eth_gasPrice × 130,000`, a
+no-tick-crossing estimate: each crossed initialized tick costs more gas, and
+quotes report `ticksCrossed`.
 
 The pattern follows
 [nestjs-typeorm-full-example](https://github.com/anataliocs/nestjs-typeorm-full-example)
@@ -220,6 +271,7 @@ Set in the environment, or in `.env.dev.local` / `.env` (both gitignored).
 | `COINBASE_API_KEY` / `COINBASE_API_SECRET` | unset | Optional CDP API key. Only authenticated Advanced Trade endpoints need it, and the current feeds don't use them |
 | `ETHERS_WS_RPC_URL` | `wss://ethereum-rpc.publicnode.com` | Ethereum mainnet WebSocket JSON-RPC URL (`ws://`/`wss://`). It may embed a provider key; only its host is logged. The e2e tests point it at anvil |
 | `ETHERS_PAIR_ADDRESS` | `0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc` | Uniswap V2 pair to watch. It must hold USDC (token0) and WETH (token1), or the app stops at startup |
+| `ETHERS_V3_POOL_ADDRESS` | `0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640` | Uniswap V3 pool to watch (default: USDC/WETH 0.05%). It must hold USDC (token0) and WETH (token1), or the app stops at startup. Its fee tier and tick spacing are read from the pool |
 
 The endpoint paths contain `eth-usdc`/`eth-usd`, but they serve whichever
 product is configured.
@@ -257,13 +309,16 @@ product is configured.
   stands in for the RPC node:
   - The tests deploy `test/contracts/MockUniswapV2Pair.sol` (the real pair's
     `token0`/`token1`/`getReserves`/`Sync` surface) with recorded mainnet
-    reserves.
+    reserves, and `test/contracts/MockUniswapV3Pool.sol` (the real pool's
+    `slot0`/`liquidity`/`tickBitmap`/`ticks` and `Swap`/`Mint`/`Burn`) with the
+    recorded mainnet price state and initialized ticks. The V3 e2e test checks
+    the $10 buy against mainnet QuoterV2's answer at that block.
   - Each `setReserves` transaction mines a real `Sync` log to the app's
     `eth_subscribe`.
   - A local TCP proxy (`test/support/tcp-proxy.ts`) cuts the WebSocket to test
     reconnects.
   - Every spec that boots `AppModule` starts anvil too.
-  - The compiled artifact is committed. After changing the contract, run
+  - The compiled artifacts are committed. After changing a contract, run
     `./scripts/ethers/build-mock-pair.sh` (needs Foundry).
 
   [`failure-state.md`](./failure-state.md) records the bugs the e2e suite found
@@ -286,22 +341,25 @@ src/
   coinbasesdk/                      Advanced Trade API client module
   coinbaseexchangesdk/              Exchange API client module (CandleTuple, CandleWindow)
   coinbase/                         domain service, SSE controller, DTOs, module
-  etherssdk/                        ethers WebSocket provider + Uniswap V2 pair (reconnects)
-  ethers/                           spot price domain service, SSE controller, DTO, module
+  etherssdk/                        ethers WebSocket provider + Uniswap V2 pair + V3 pool (reconnects)
+  ethers/                           spot price domain service, SSE controller, DTOs, module,
+                                    execution-quotes.ts (shared quote builder, V2 math),
+                                    uniswap-v3-math.ts (TickMath, SqrtPriceMath, SwapMath, swap loop)
 client/
   src/sse/common/sseConnect.js      shared EventSource wrapper
   src/sse/coinbase/                 thin client pages and their scripts
-  src/sse/ethers/                   on-chain spot price page and script
+  src/sse/ethers/                   on-chain V2 and V3 pages and their scripts
   util/utils.js                     per-feed link builders
 scripts/coinbase/                   curl SSE clients
-scripts/ethers/                     curl SSE client, mock pair build script
+scripts/ethers/                     curl SSE clients, mock pair/pool build script
 test/
   coinbase.e2e-spec.ts              price feed e2e
   coinbase-candles.e2e-spec.ts      candle feed e2e
-  ethers.e2e-spec.ts                on-chain spot price e2e (anvil)
+  ethers.e2e-spec.ts                on-chain V2 spot price e2e (anvil)
+  ethers-v3.e2e-spec.ts             on-chain V3 price, range and quotes e2e (anvil)
   support/                          WireMock + stub helpers, anvil + mock pair helpers, TCP proxy, SSE frame reader
-  contracts/                        MockUniswapV2Pair.sol
-  artifacts/                        its compiled ABI + bytecode
+  contracts/                        MockUniswapV2Pair.sol, MockUniswapV3Pool.sol
+  artifacts/                        their compiled ABI + bytecode
   __mocks__/wiremock/               recorded Coinbase responses
 ```
 

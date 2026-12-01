@@ -3,8 +3,10 @@
 NestJS 11 service that wraps third-party SDKs/APIs and streams their data to
 clients as reactive, non-blocking RxJS streams over Server-Sent Events (SSE).
 Current feeds: Coinbase ETH-USDC price (Advanced Trade API), ETH-USD OHLCV
-candles (Exchange API), and the on-chain ETH/USDC spot price pushed from the
-Uniswap V2 pair's `Sync` events over a WebSocket RPC (ethers v6).
+candles (Exchange API), and two on-chain ETH/USDC feeds over one WebSocket RPC
+(ethers v6): the Uniswap V2 pair's `Sync` events, and the Uniswap V3 pool's
+`Swap`/`Mint`/`Burn` events (exact mid from `sqrtPriceX96`, liquidity range,
+tick-by-tick execution quotes). Both carry execution quotes per ticket size.
 
 ## Commands
 
@@ -19,6 +21,7 @@ pnpm test:e2e       # e2e (test/*.e2e-spec.ts) – Docker must be running
 ./scripts/coinbase/sse-curl.sh          # watch the ETH-USDC price stream from a running app
 ./scripts/coinbase/sse-candles-curl.sh  # watch the ETH-USD candle stream
 ./scripts/ethers/sse-curl.sh            # watch the on-chain ETH/USDC spot price stream
+./scripts/ethers/sse-uniswap-v3-curl.sh # watch the Uniswap V3 price, range and quotes stream
 ./scripts/ethers/build-mock-pair.sh     # recompile test/contracts → test/artifacts (needs forge)
 ```
 
@@ -67,7 +70,9 @@ test/__mocks__/wiremock/{mappings,__files}/  # recorded API responses
 One SDK module per upstream client/host. Coinbase has two: `coinbasesdk/`
 (Advanced Trade, `CBAdvancedTradeClient`) and `coinbaseexchangesdk/` (Exchange,
 `CBExchangeClient`). Both feed one domain service, controller and module.
-`etherssdk/` + `ethers/` are the on-chain feed (one WebSocket RPC node).
+`etherssdk/` + `ethers/` are the on-chain feeds: one WebSocket RPC node, one
+`EthersSdkService` with a `Contract` per venue (V2 pair, V3 pool), one domain
+service and controller with an endpoint per venue.
 
 Naming: kebab/dot-case for Nest files (`coinbase.sse.controller.ts`), camelCase
 for SDK module/config files (`coinbaseSdk.module.ts`) and client JS.
@@ -121,6 +126,25 @@ layers, with these differences (reference: `src/ethers/`):
   `retry` (backoff) → `distinctUntilChanged` → `map` to `MessageEvent` (ids count emissions) → `shareReplay`.
 - Validate what you subscribe to at startup (e.g. the pair's tokens), since a
   wrong address gives silently wrong prices.
+- Register contract listeners through the SDK's `listen`/`unlisten` registry,
+  so every subscription is dropped on `close` the same way.
+
+**Execution quotes** (`src/ethers/execution-quotes.ts`): every venue goes
+through `buildExecutionQuotes({ base, quote, mid, lpFeeBps, gasPriceWei, swap })`.
+The venue supplies only an exact `Mid` fraction and an in-memory exact-input
+`swap`. The builder owns the breakdown (`spotDelta`, `lpFee`,
+`priceImpactBps`, `slippageBps`, `allInPrice`, `allInSlippageBps`,
+`allInAmount`), so V2 and V3 stay comparable. Quotes are mapped in the domain
+service with `concatMap(from(promise))` (I/O: the gas price and any missing
+tick state), never in the controller.
+
+**Uniswap V3** (`src/ethers/uniswap-v3-math.ts`): a bigint port of `TickMath`,
+`SqrtPriceMath`, `SwapMath`, the bitmap walk and the swap loop. Keep it exact:
+it must match QuoterV2 to the wei (`uniswap-v3-math.spec.ts` checks this
+against `src/ethers/__fixtures__/uniswap-v3-usdc-weth-pool.json`, recorded
+from mainnet). Pure functions throw `MissingTickData` for unloaded state; the
+service loads it (pinned to the update's block) and retries, up to
+`MAX_TICK_LOADS`. A `Mint`/`Burn` invalidates the tick cache.
 
 **Thin client**
 - Plain HTML + ES modules, no build step. Pico CSS v2 from
@@ -159,11 +183,13 @@ skipped failures, and the shared poll.
   calls out in `onModuleInit`. Otherwise the ethers SDK would reach mainnet.
 - WebSocket upstreams (the ethers feed) can't use WireMock. Use anvil
   (`@hellaweb3/foundryanvil-testcontainers-nodejs`, image pinned in
-  `ethers-anvil.ts`) with `MockUniswapV2Pair` deployed. `setReserves` mines a
-  real `Sync` log. Cut the socket with `test/support/tcp-proxy.ts`
+  `ethers-anvil.ts`) with `MockUniswapV2Pair` and `MockUniswapV3Pool`
+  deployed. `setReserves` mines a real `Sync` log; `v3Swap`/`v3Mint` mine real
+  `Swap`/`Mint` logs. The V3 pool is deployed with the recorded mainnet state
+  and ticks; deploy a fresh one per test when a test mints. Cut the socket with `test/support/tcp-proxy.ts`
   (`dropConnections()`). Before mining a tx a test expects to receive, wait
-  for the subscription to exist (`sdk.syncListenerCount() === 1`, or the first
-  snapshot event). Poll with `waitFor`, never fixed sleeps.
+  for the subscription to exist (`sdk.syncListenerCount() === 1`,
+  `sdk.swapListenerCount() === 1`, or the first snapshot event). Poll with `waitFor`, never fixed sleeps.
 - A test that expects `app.init()` to fail must still `app.close()`: Nest skips
   shutdown hooks on a failed init, and the leaked socket keeps Jest from exiting.
   `failure-state.md` lists the bugs the e2e suite has caught.
@@ -223,6 +249,17 @@ skipped failures, and the shared poll.
   with a `getReserves` snapshot.
 - The pair's token0 is USDC (6 decimals) and token1 is WETH (18). Price math
   is bigint and rounds down to 6 decimals. Never use floats for reserves.
+- V3: `sqrtPriceX96² / 2^192` is raw token1 per raw token0, so pricing WETH in
+  USDC inverts it, and a **higher tick is a lower ETH price** (`TickRange`'s
+  `priceLow` is at `tickUpper`). `swapExactInput(zeroForOne = true)` is USDC in.
+- Mainnet V3 `Swap`s on the 0.05% pool are frequent (several per block), unlike
+  V2 `Sync`. A `Swap` log has the new `sqrtPriceX96`, `tick` and `liquidity`,
+  so no RPC read is needed per swap once ticks are cached.
+- QuoterV2's `initializedTicksCrossed` counts differently from ours (it can
+  be one higher, counting the starting tick). Compare amounts and
+  `sqrtPriceX96After`, not tick counts.
+- Gas is a fixed `SWAP_GAS_UNITS` (130k, no tick crossing). QuoterV2's
+  pool-only `gasEstimate` was ~87–96k uncrossed and ~150–200k with 2–5 crossings.
 
 ## Env vars
 
@@ -237,3 +274,4 @@ skipped failures, and the shared poll.
 | `COINBASE_EXCHANGE_API_BASE_URL` | Override Coinbase Exchange API URL (e2e: WireMock) |
 | `ETHERS_WS_RPC_URL` | Ethereum WebSocket RPC URL (default `wss://ethereum-rpc.publicnode.com`; e2e: anvil via TCP proxy). May contain a key, so only its host is logged |
 | `ETHERS_PAIR_ADDRESS` | Uniswap V2 pair (default USDC/WETH `0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc`; must hold USDC/WETH or boot fails) |
+| `ETHERS_V3_POOL_ADDRESS` | Uniswap V3 pool (default USDC/WETH 0.05% `0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640`; must hold USDC/WETH or boot fails; fee and tick spacing are read from it) |

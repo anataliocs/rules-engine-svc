@@ -24,6 +24,24 @@ export const UNISWAP_V2_PAIR_ABI = [
   'event Sync(uint112 reserve0, uint112 reserve1)',
 ] as const;
 
+/**
+ * The part of the Uniswap V3 pool ABI this service uses.
+ * @see https://docs.uniswap.org/contracts/v3/reference/core/UniswapV3Pool
+ */
+export const UNISWAP_V3_POOL_ABI = [
+  'function token0() view returns (address)',
+  'function token1() view returns (address)',
+  'function fee() view returns (uint24)',
+  'function tickSpacing() view returns (int24)',
+  'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked)',
+  'function liquidity() view returns (uint128)',
+  'function tickBitmap(int16 wordPosition) view returns (uint256)',
+  'function ticks(int24 tick) view returns (uint128 liquidityGross, int128 liquidityNet, uint256 feeGrowthOutside0X128, uint256 feeGrowthOutside1X128, int56 tickCumulativeOutside, uint160 secondsPerLiquidityOutsideX128, uint32 secondsOutside, bool initialized)',
+  'event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)',
+  'event Mint(address sender, address indexed owner, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount, uint256 amount0, uint256 amount1)',
+  'event Burn(address indexed owner, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount, uint256 amount0, uint256 amount1)',
+] as const;
+
 /** First reconnect delay after the WebSocket closes. It doubles per failed attempt. */
 export const RECONNECT_BASE_DELAY_MS = 1000;
 /** Upper bound for the reconnect delay. */
@@ -54,6 +72,32 @@ export type SyncListener = (
   log: SyncLog,
 ) => void;
 
+/** Where a pool event log sits on chain. */
+export type PoolLog = SyncLog;
+
+export interface V3PoolConfig {
+  token0: string;
+  token1: string;
+  /** Fee in hundredths of a bip: 500 = 0.05% */
+  fee: number;
+  tickSpacing: number;
+}
+
+/** The V3 pool's price state: from `slot0()` + `liquidity()`, or a `Swap` log. */
+export interface V3PriceState {
+  sqrtPriceX96: bigint;
+  tick: number;
+  liquidity: bigint;
+}
+
+export type SwapListener = (state: V3PriceState, log: PoolLog) => void;
+
+/** A `Mint` or `Burn`: in-range liquidity or initialized ticks changed. */
+export type LiquidityChangeListener = (
+  event: 'Mint' | 'Burn',
+  log: PoolLog,
+) => void;
+
 /**
  * `WebSocketProvider` whose requests can't become unhandled rejections.
  *
@@ -74,14 +118,29 @@ class GuardedWebSocketProvider extends WebSocketProvider {
   }
 }
 
-type SyncHandler = (
-  reserve0: bigint,
-  reserve1: bigint,
-  payload: ContractEventPayload,
-) => void;
+/** An ethers contract event handler: the event's args, then its payload. */
+type EventHandler = (...args: unknown[]) => void;
+
+/** One `contract.on(event, handler)` registered for a listener. */
+interface Registration {
+  contract: 'pair' | 'pool';
+  event: string;
+  handler: EventHandler;
+}
+
+/** Where the log of an ethers event payload (its last handler arg) sits. */
+function logOf(args: unknown[]): PoolLog {
+  const { log } = args[args.length - 1] as ContractEventPayload;
+  return {
+    blockNumber: log.blockNumber,
+    transactionHash: log.transactionHash,
+    logIndex: log.index,
+  };
+}
 
 /**
- * ethers v6 wrapper for one Uniswap V2 pair over a WebSocket RPC connection.
+ * ethers v6 wrapper for one Uniswap V2 pair and one Uniswap V3 pool over a
+ * single WebSocket RPC connection.
  *
  * ethers' `WebSocketProvider` does not reconnect: when the socket closes, its
  * subscriptions stop and its requests never settle. So this service watches
@@ -97,15 +156,18 @@ export class EthersSdkService
   private readonly logger: Logger = new Logger(EthersSdkService.name);
 
   readonly pairAddress: string;
+  readonly v3PoolAddress: string;
   private readonly rpcHost: string;
 
   private socket: WebSocket;
   private pair: Contract;
+  private pool: Contract;
   private network?: Network;
   /** Settles when the current socket's provider has detected its network. */
   private opening: Promise<void>;
 
-  private readonly syncHandlers = new Map<SyncListener, SyncHandler>();
+  /** Contract event handlers registered per listener (`onSync`, `onSwap`, ...). */
+  private readonly registrations = new Map<object, Registration[]>();
   private readonly disconnectListeners = new Set<() => void>();
 
   private everConnected = false;
@@ -119,6 +181,7 @@ export class EthersSdkService
   ) {
     super(`Ethers SDK WebSocket provider is not connected.`);
     this.pairAddress = options.pairAddress;
+    this.v3PoolAddress = options.v3PoolAddress;
     this.rpcHost = new URL(options.wsRpcUrl).host;
     this.opening = this.open();
   }
@@ -167,33 +230,127 @@ export class EthersSdkService
   }
 
   /**
+   * The V3 pool's tokens, fee tier and tick spacing (immutable).
+   * @see https://docs.uniswap.org/contracts/v3/reference/core/interfaces/pool/IUniswapV3PoolImmutables
+   */
+  async getV3PoolConfig(): Promise<V3PoolConfig> {
+    const pool = this.connectedPool();
+    const call = (name: string) => pool.getFunction(name).staticCall();
+    const [token0, token1, fee, tickSpacing] = (await Promise.all([
+      call('token0'),
+      call('token1'),
+      call('fee'),
+      call('tickSpacing'),
+    ])) as [string, string, bigint, bigint];
+    return {
+      token0,
+      token1,
+      fee: Number(fee),
+      tickSpacing: Number(tickSpacing),
+    };
+  }
+
+  /**
+   * The V3 pool's price state as of `blockTag` (default: latest): `slot0()`
+   * for `sqrtPriceX96` and `tick`, plus the in-range `liquidity()`.
+   * @see https://docs.uniswap.org/contracts/v3/reference/core/interfaces/pool/IUniswapV3PoolState#slot0
+   */
+  async getSlot0(blockTag?: number): Promise<V3PriceState> {
+    const pool = this.connectedPool();
+    const [slot0, liquidity] = (await Promise.all([
+      pool.getFunction('slot0').staticCall({ blockTag }),
+      pool.getFunction('liquidity').staticCall({ blockTag }),
+    ])) as [[bigint, bigint], bigint];
+    return {
+      sqrtPriceX96: slot0[0],
+      tick: Number(slot0[1]),
+      liquidity,
+    };
+  }
+
+  /**
+   * One 256-bit word of the V3 pool's `tickBitmap`: bit `i` is set when tick
+   * `(wordPos · 256 + i) · tickSpacing` is initialized.
+   */
+  async getTickBitmap(wordPos: number, blockTag?: number): Promise<bigint> {
+    return (await this.connectedPool()
+      .getFunction('tickBitmap')
+      .staticCall(wordPos, { blockTag })) as bigint;
+  }
+
+  /** `liquidityNet` of a V3 tick: in-range liquidity added when crossing it upward. */
+  async getTickLiquidityNet(tick: number, blockTag?: number): Promise<bigint> {
+    const info = (await this.connectedPool()
+      .getFunction('ticks')
+      .staticCall(tick, { blockTag })) as [bigint, bigint];
+    return info[1];
+  }
+
+  /**
    * Calls `listener` for every `Sync` log the pair emits, via one
    * `eth_subscribe("logs")` shared by all listeners.
    * The subscription ends when the socket closes (see `onDisconnect`).
    * @see https://docs.uniswap.org/contracts/v2/reference/smart-contracts/pair#sync
    */
   async onSync(listener: SyncListener): Promise<void> {
-    const pair = this.connectedPair();
-    const handler: SyncHandler = (reserve0, reserve1, { log }) =>
-      listener(reserve0, reserve1, {
-        blockNumber: log.blockNumber,
-        transactionHash: log.transactionHash,
-        logIndex: log.index,
-      });
-    this.syncHandlers.set(listener, handler);
-    await pair.on('Sync', handler);
+    await this.listen(listener, 'pair', 'Sync', (...args) =>
+      listener(args[0] as bigint, args[1] as bigint, logOf(args)),
+    );
   }
 
   /** Removes a `Sync` listener. A no-op while disconnected. */
   async offSync(listener: SyncListener): Promise<void> {
-    const handler = this.syncHandlers.get(listener);
-    this.syncHandlers.delete(listener);
-    if (handler && this.isConnected()) await this.pair.off('Sync', handler);
+    await this.unlisten(listener);
   }
 
   /** How many `Sync` listeners the current connection has. */
   async syncListenerCount(): Promise<number> {
     return this.isConnected() ? this.pair.listenerCount('Sync') : 0;
+  }
+
+  /**
+   * Calls `listener` with the V3 pool's price state after every `Swap`.
+   * @see https://docs.uniswap.org/contracts/v3/reference/core/interfaces/pool/IUniswapV3PoolEvents#swap
+   */
+  async onSwap(listener: SwapListener): Promise<void> {
+    await this.listen(listener, 'pool', 'Swap', (...args) =>
+      listener(
+        {
+          sqrtPriceX96: args[4] as bigint,
+          liquidity: args[5] as bigint,
+          tick: Number(args[6]),
+        },
+        logOf(args),
+      ),
+    );
+  }
+
+  /** Removes a `Swap` listener. A no-op while disconnected. */
+  async offSwap(listener: SwapListener): Promise<void> {
+    await this.unlisten(listener);
+  }
+
+  /** How many `Swap` listeners the current connection has. */
+  async swapListenerCount(): Promise<number> {
+    return this.isConnected() ? this.pool.listenerCount('Swap') : 0;
+  }
+
+  /**
+   * Calls `listener` for every V3 `Mint` and `Burn`: liquidity was added or
+   * removed, so initialized ticks (and maybe the in-range liquidity) changed.
+   */
+  async onLiquidityChange(listener: LiquidityChangeListener): Promise<void> {
+    await this.listen(listener, 'pool', 'Mint', (...args) =>
+      listener('Mint', logOf(args)),
+    );
+    await this.listen(listener, 'pool', 'Burn', (...args) =>
+      listener('Burn', logOf(args)),
+    );
+  }
+
+  /** Removes a `Mint`/`Burn` listener. A no-op while disconnected. */
+  async offLiquidityChange(listener: LiquidityChangeListener): Promise<void> {
+    await this.unlisten(listener);
   }
 
   /**
@@ -209,7 +366,7 @@ export class EthersSdkService
   async onModuleInit() {
     await this.opening;
     this.logger.log(
-      `Ethers SDK Status: ${this._rpcServerStatus} - RPC host: ${this.rpcHost} - Chain id: ${this.network?.chainId} - Pair: ${this.pairAddress}`,
+      `Ethers SDK Status: ${this._rpcServerStatus} - RPC host: ${this.rpcHost} - Chain id: ${this.network?.chainId} - V2 pair: ${this.pairAddress} - V3 pool: ${this.v3PoolAddress}`,
     );
   }
 
@@ -217,7 +374,7 @@ export class EthersSdkService
     this.shuttingDown = true;
     clearTimeout(this.reconnectTimer);
     this.disconnected();
-    this.syncHandlers.clear();
+    this.registrations.clear();
     await this._rpcServer.destroy();
     this.logger.log(`Closing Ethers SDK WebSocket provider: ${_signal}`);
   }
@@ -231,9 +388,42 @@ export class EthersSdkService
     return this.pair;
   }
 
+  private connectedPool(): Contract {
+    this.checkServerStarted();
+    return this.pool;
+  }
+
   /**
-   * Opens a socket and builds a provider and pair contract on it. Resolves
-   * once the network is detected; rejects if the socket closes first.
+   * Registers `handler` for `event` on the pair or pool on behalf of
+   * `listener`; `unlisten(listener)` removes all of the listener's handlers.
+   */
+  private async listen(
+    listener: object,
+    contract: Registration['contract'],
+    event: string,
+    handler: EventHandler,
+  ): Promise<void> {
+    const target =
+      contract === 'pair' ? this.connectedPair() : this.connectedPool();
+    const registrations = this.registrations.get(listener) ?? [];
+    registrations.push({ contract, event, handler });
+    this.registrations.set(listener, registrations);
+    await target.on(event, handler);
+  }
+
+  /** Removes `listener`'s handlers. A no-op while disconnected. */
+  private async unlisten(listener: object): Promise<void> {
+    const registrations = this.registrations.get(listener) ?? [];
+    this.registrations.delete(listener);
+    if (!this.isConnected()) return;
+    for (const { contract, event, handler } of registrations) {
+      await (contract === 'pair' ? this.pair : this.pool).off(event, handler);
+    }
+  }
+
+  /**
+   * Opens a socket and builds a provider plus pair and pool contracts on it.
+   * Resolves once the network is detected; rejects if the socket closes first.
    */
   private open(): Promise<void> {
     const socket = new WebSocket(this.options.wsRpcUrl);
@@ -241,6 +431,7 @@ export class EthersSdkService
     this.socket = socket;
     this._rpcServer = provider;
     this.pair = new Contract(this.pairAddress, UNISWAP_V2_PAIR_ABI, provider);
+    this.pool = new Contract(this.v3PoolAddress, UNISWAP_V3_POOL_ABI, provider);
 
     const opening = new Promise<void>((resolve, reject) => {
       socket.addEventListener('close', (event) => {
@@ -269,7 +460,7 @@ export class EthersSdkService
   ) {
     if (this.shuttingDown || socket !== this.socket) return;
     this.disconnected();
-    this.syncHandlers.clear();
+    this.registrations.clear();
     void provider.destroy();
     // A failed first open fails the boot (onModuleInit) instead of retrying.
     if (!this.everConnected) return;

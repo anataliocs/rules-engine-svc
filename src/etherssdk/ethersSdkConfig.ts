@@ -12,4 +12,10 @@ export interface EthersSdkConfig {
    * mock pair deployed to anvil in e2e tests.
    */
   pairAddress: string;
+  /*
+   * Address of the Uniswap V3 pool contract to read and watch.
+   * Example: `0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640` (USDC/WETH 0.05%),
+   * or the mock pool deployed to anvil in e2e tests.
+   */
+  v3PoolAddress: string;
 }

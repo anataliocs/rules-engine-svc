@@ -28,3 +28,16 @@ export function createLinkEthersSpotPrice(spotPrice) {
     : 'Open the snapshot block on Etherscan';
   return link;
 }
+
+export function createLinkEthersV3SpotPrice(v3) {
+  const link = document.createElement('a');
+  link.href = v3.transactionHash
+    ? `https://etherscan.io/tx/${v3.transactionHash}`
+    : `https://etherscan.io/block/${v3.blockNumber}`;
+  link.text = `V3 ${v3.baseToken}/${v3.quoteToken} @ ${v3.price} (tick ${v3.tick}, ${v3.source}, block ${v3.blockNumber}) - View on Etherscan`;
+  link.target = '_blank';
+  link.title = v3.transactionHash
+    ? `Open the ${v3.source} transaction on Etherscan`
+    : 'Open the slot0 block on Etherscan';
+  return link;
+}

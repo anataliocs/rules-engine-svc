@@ -2,6 +2,7 @@ import {
   AnvilContainer,
   AnvilOptions,
 } from '@hellaweb3/foundryanvil-testcontainers-nodejs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { USDC_WETH } from '../../src/ethers/ethers.service';
 
@@ -97,31 +98,156 @@ export async function setReserves(
 export const usdc = (n: number) => BigInt(Math.round(n * 1e6));
 export const weth = (n: number) => BigInt(n) * 10n ** 18n;
 
+const MOCK_V3_POOL = 'MockUniswapV3Pool.json';
+
 /**
- * Point the app's ethers SDK at `wsUrl` (anvil, or a proxy in front of it)
- * and `pair`. Call it before booting `AppModule`, because the SDK connects and
- * the service reads the pair's tokens in `onModuleInit`. Returns a function
- * that restores the env.
+ * Recorded mainnet USDC/WETH 0.05% V3 pool (block 26532117): its price state
+ * and the initialized ticks near the price, from the same fixture as the unit
+ * tests. QuoterV2 at that block gives `RECORDED_V3_BUY_10_USDC_OUT` WETH for
+ * 10 USDC.
  */
-export function useEthersAnvil(wsUrl: string, pair: string): () => void {
+const V3_FIXTURE = JSON.parse(
+  readFileSync(
+    join(
+      __dirname,
+      '..',
+      '..',
+      'src',
+      'ethers',
+      '__fixtures__',
+      'uniswap-v3-usdc-weth-pool.json',
+    ),
+    'utf8',
+  ),
+) as {
+  state: { sqrtPriceX96: string; tick: number; liquidity: string };
+  liquidityNet: Record<string, string>;
+};
+export const RECORDED_V3 = {
+  sqrtPriceX96: BigInt(V3_FIXTURE.state.sqrtPriceX96),
+  tick: V3_FIXTURE.state.tick,
+  liquidity: BigInt(V3_FIXTURE.state.liquidity),
+  fee: 500,
+  tickSpacing: 10,
+} as const;
+export const RECORDED_V3_BUY_10_USDC_OUT = '0.006032366900282378';
+
+/** `setTicks` writes ~2 storage slots per tick; `swap` and `mint` a few. */
+const V3_SETUP_GAS = 3_000_000n;
+const V3_TX_GAS = 300_000n;
+
+/**
+ * Deploys a `MockUniswapV3Pool` holding `tokens` (default USDC/WETH, like the
+ * real pool) at the recorded state, with the recorded initialized ticks.
+ * Returns its address.
+ */
+export async function deployMockV3Pool(
+  anvil: EthersAnvil,
+  tokens: readonly [string, string] = [
+    USDC_WETH.token0.address,
+    USDC_WETH.token1.address,
+  ],
+): Promise<`0x${string}`> {
+  const [deployer] = await anvil.addresses();
+  const { sqrtPriceX96, tick, liquidity, fee, tickSpacing } = RECORDED_V3;
+  const receipt = await anvil.deployContract(
+    anvil.contractAbi(MOCK_V3_POOL),
+    anvil.contractBytecode(MOCK_V3_POOL),
+    deployer,
+    [...tokens, fee, tickSpacing, sqrtPriceX96, tick, liquidity],
+  );
+  const pool = receipt.contractAddress;
+  if (!pool) throw new Error('MockUniswapV3Pool not deployed');
+  const entries = Object.entries(V3_FIXTURE.liquidityNet);
+  await writeV3(
+    anvil,
+    pool,
+    'setTicks',
+    [entries.map(([t]) => Number(t)), entries.map(([, net]) => BigInt(net))],
+    V3_SETUP_GAS,
+  );
+  return pool;
+}
+
+function writeV3(
+  anvil: EthersAnvil,
+  pool: `0x${string}`,
+  functionName: 'setTicks' | 'swap' | 'mint',
+  args: unknown[],
+  gas = V3_TX_GAS,
+) {
+  return anvil.confirm(
+    anvil.testClient.writeContract({
+      address: pool,
+      abi: anvil.contractAbi(MOCK_V3_POOL),
+      functionName,
+      args,
+      gas,
+    }),
+  );
+}
+
+/** Mines a V3 `swap` to the given state, which emits `Swap`. Returns the receipt. */
+export function v3Swap(
+  anvil: EthersAnvil,
+  pool: `0x${string}`,
+  state: { sqrtPriceX96: bigint; tick: number; liquidity: bigint },
+) {
+  return writeV3(anvil, pool, 'swap', [
+    state.sqrtPriceX96,
+    state.tick,
+    state.liquidity,
+    0n,
+    0n,
+  ]);
+}
+
+/** Mines a V3 `mint` of `amount` liquidity over [tickLower, tickUpper), which emits `Mint`. */
+export function v3Mint(
+  anvil: EthersAnvil,
+  pool: `0x${string}`,
+  tickLower: number,
+  tickUpper: number,
+  amount: bigint,
+) {
+  return writeV3(anvil, pool, 'mint', [tickLower, tickUpper, amount]);
+}
+
+/**
+ * Point the app's ethers SDK at `wsUrl` (anvil, or a proxy in front of it),
+ * `pair` and `v3Pool`. Call it before booting `AppModule`, because the SDK
+ * connects and the service reads the contracts' tokens in `onModuleInit`.
+ * Returns a function that restores the env.
+ */
+export function useEthersAnvil(
+  wsUrl: string,
+  pair: string,
+  v3Pool: string,
+): () => void {
   process.env.ETHERS_WS_RPC_URL = wsUrl;
   process.env.ETHERS_PAIR_ADDRESS = pair;
+  process.env.ETHERS_V3_POOL_ADDRESS = v3Pool;
   return () => {
     delete process.env.ETHERS_WS_RPC_URL;
     delete process.env.ETHERS_PAIR_ADDRESS;
+    delete process.env.ETHERS_V3_POOL_ADDRESS;
   };
 }
 
 /**
- * For specs that boot `AppModule` without testing the ethers feed: starts
- * anvil, deploys the mock pair and points the app at it, so the ethers SDK
- * stays off the network. Call `stop()` in `afterAll`.
+ * For specs that boot `AppModule` without testing the ethers feeds: starts
+ * anvil, deploys the mock pair and pool and points the app at them, so the
+ * ethers SDK stays off the network. Call `stop()` in `afterAll`.
  */
 export async function startEthersUpstream(): Promise<{
   stop: () => Promise<void>;
 }> {
   const anvil = await startEthersAnvil();
-  const restoreEnv = useEthersAnvil(anvil.wsUrl, await deployMockPair(anvil));
+  const restoreEnv = useEthersAnvil(
+    anvil.wsUrl,
+    await deployMockPair(anvil),
+    await deployMockV3Pool(anvil),
+  );
   return {
     stop: async () => {
       restoreEnv();

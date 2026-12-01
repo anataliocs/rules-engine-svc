@@ -10,14 +10,15 @@ const BPS = 10_000n;
 export const TICKET_SIZES = [10, 100, 200, 500, 1000] as const;
 
 /**
- * Estimated gas for a single-hop Uniswap V2 router swap (`swapExactTokensForETH`
- * / `swapExactETHForTokens` typically use ~110k–130k). Used to price gas in USDC.
+ * Estimated gas for a single-hop router swap that crosses no initialized
+ * tick (V2 `swapExactTokensForETH` / `swapExactETHForTokens`, V3
+ * `exactInputSingle`: typically ~110k–130k). Used to price gas in USDC.
  */
 export const SWAP_GAS_UNITS = 130_000n;
 
 /** Fractional digits of prices and quote-token amounts: USDC's precision. */
 export const QUOTE_DECIMALS = 6;
-/** Fractional digits of slippage in basis points. */
+/** Fractional digits of basis points. */
 const BPS_DECIMALS = 2;
 
 export interface Token {
@@ -28,6 +29,37 @@ export interface Token {
 /** One side of the pool: a token and its raw reserve. */
 export interface Side extends Token {
   reserve: bigint;
+}
+
+/**
+ * The mid (spot) price as an exact fraction: `quote` raw quote-token units
+ * per `base` raw base-token units. V2: the reserves. V3: from `sqrtPriceX96`.
+ */
+export interface Mid {
+  quote: bigint;
+  base: bigint;
+}
+
+/** Raw result of swapping an exact input. */
+export interface SwapResult {
+  amountIn: bigint;
+  amountOut: bigint;
+  /** LP fee charged, in the input token */
+  feeAmount: bigint;
+  /** V3 only: initialized ticks the swap crossed */
+  ticksCrossed?: number;
+}
+
+/** Swaps an exact `amountIn`: quote token in for a `buy`, base token in for a `sell`. */
+export type ExactInputSwap = (
+  side: 'buy' | 'sell',
+  amountIn: bigint,
+) => SwapResult;
+
+export interface ExecutionQuotes {
+  lpFeeBps: number;
+  gas: GasEstimate;
+  quotes: ExecutionQuote[];
 }
 
 /**
@@ -92,17 +124,17 @@ export function getAmountOut(
 }
 
 /**
- * Gas for one swap, priced in the quote token at the pool's mid price.
+ * Gas for one swap, priced in the quote token at the mid price.
  * Assumes the base token is WETH, so wei convert 1:1 to raw base units.
  */
 export function estimateGas(
   gasPriceWei: bigint,
-  base: Side,
-  quote: Side,
+  mid: Mid,
+  quote: Token,
   gasUnits: bigint = SWAP_GAS_UNITS,
 ): { gas: GasEstimate; costQuoteRaw: bigint } {
   const costWei = gasPriceWei * gasUnits;
-  const costQuoteRaw = (costWei * quote.reserve) / base.reserve;
+  const costQuoteRaw = (costWei * mid.quote) / mid.base;
   return {
     costQuoteRaw,
     gas: {
@@ -115,89 +147,143 @@ export function estimateGas(
 }
 
 /**
- * Buy and sell quotes for one ticket size of `notional` whole quote tokens.
+ * Builds one quote from a swap result, splitting how far it lands from spot
+ * into its three causes: the LP fee, the price impact of moving along the
+ * curve, and gas.
  *
- * - `buy`: pay `notional` quote tokens, receive base tokens.
- * - `sell`: sell the base tokens worth `notional` at mid, receive quote tokens.
+ * - `spotDelta`: `executionPrice − spot`, in quote tokens per base token.
+ * - `priceImpactBps`: the curve alone, i.e. the net-of-fee input vs spot.
+ * - `slippageBps`: `executionPrice` vs spot (fee and price impact).
+ * - `allInPrice` / `allInSlippageBps`: also paying `gasCostQuoteRaw`.
+ * - `allInAmount`: what a buy costs in total (input plus gas), or what a
+ *   sell nets (output minus gas), in the quote token.
  *
- * `executionPrice` includes the LP fee and the price impact of the trade;
- * `allInPrice` also charges `gasCostQuoteRaw`. Slippage is measured against
- * the mid price, in basis points, positive when worse than mid.
+ * Basis points are positive when worse than spot.
  */
-export function quoteTicket(
+export function buildQuote(
+  side: 'buy' | 'sell',
   notional: number,
-  base: Side,
-  quote: Side,
+  base: Token,
+  quote: Token,
+  mid: Mid,
+  swap: SwapResult,
   gasCostQuoteRaw: bigint,
-): ExecutionQuote[] {
-  const quoteIn = BigInt(notional) * 10n ** BigInt(quote.decimals);
-  // Slippage of a trade of `quoteAmount` for `baseAmount` vs mid
-  // (quote.reserve / base.reserve), in bps; `sign` 1 for buys, -1 for sells.
-  const slippageBps = (quoteAmount: bigint, baseAmount: bigint, sign: bigint) =>
+): ExecutionQuote {
+  const { amountIn, amountOut, feeAmount } = swap;
+  if (amountOut === 0n) {
+    throw new Error(
+      `$${notional} ${side} gets no ${side === 'buy' ? base.symbol : quote.symbol}`,
+    );
+  }
+  const buy = side === 'buy';
+  const sign = buy ? 1n : -1n;
+  // The fill's quote-token and base-token amounts.
+  const [quoteAmt, baseAmt] = buy
+    ? [amountIn, amountOut]
+    : [amountOut, amountIn];
+  const bps = (q: bigint, b: bigint) =>
     formatFraction(
-      sign * (quoteAmount * base.reserve - baseAmount * quote.reserve) * BPS,
-      baseAmount * quote.reserve,
+      sign * (q * mid.base - b * mid.quote) * BPS,
+      b * mid.quote,
       BPS_DECIMALS,
     );
-  const fee = (amount: bigint) => (amount * LP_FEE_BPS) / BPS;
+  const netIn = amountIn - feeAmount;
+  const allIn = buy ? quoteAmt + gasCostQuoteRaw : quoteAmt - gasCostQuoteRaw;
+  const scale = (t: Token) => 10n ** BigInt(t.decimals);
 
-  // Buy base with quote.
-  const baseOut = getAmountOut(quoteIn, quote.reserve, base.reserve);
-  if (baseOut === 0n) throw new Error(`$${notional} buys no ${base.symbol}`);
-  const buyAllIn = quoteIn + gasCostQuoteRaw;
-  const buy: ExecutionQuote = {
-    side: 'buy',
+  return {
+    side,
     notional: notional.toString(),
-    tokenIn: quote.symbol,
-    amountIn: formatUnits(quoteIn, quote),
-    tokenOut: base.symbol,
-    amountOut: formatUnits(baseOut, base),
-    executionPrice: formatPrice(quoteIn, quote, baseOut, base),
-    lpFee: formatUnits(fee(quoteIn), quote),
-    slippageBps: slippageBps(quoteIn, baseOut, 1n),
-    allInPrice: formatPrice(buyAllIn, quote, baseOut, base),
-    allInSlippageBps: slippageBps(buyAllIn, baseOut, 1n),
+    tokenIn: (buy ? quote : base).symbol,
+    amountIn: formatUnits(amountIn, buy ? quote : base),
+    tokenOut: (buy ? base : quote).symbol,
+    amountOut: formatUnits(amountOut, buy ? base : quote),
+    executionPrice: formatPrice(quoteAmt, quote, baseAmt, base),
+    spotDelta: formatFraction(
+      (quoteAmt * mid.base - mid.quote * baseAmt) * scale(base),
+      baseAmt * mid.base * scale(quote),
+      QUOTE_DECIMALS,
+    ),
+    // A sell pays its fee in the base token: shown at mid in the quote token.
+    lpFee: formatUnits(
+      buy ? feeAmount : (feeAmount * mid.quote) / mid.base,
+      quote,
+    ),
+    priceImpactBps: buy ? bps(netIn, amountOut) : bps(amountOut, netIn),
+    slippageBps: bps(quoteAmt, baseAmt),
+    allInPrice: formatPrice(allIn, quote, baseAmt, base),
+    allInSlippageBps: bps(allIn, baseAmt),
+    allInAmount: formatUnits(allIn, quote),
+    ...(swap.ticksCrossed === undefined
+      ? {}
+      : { ticksCrossed: swap.ticksCrossed }),
   };
-
-  // Sell the base amount worth `notional` at mid.
-  const baseIn = (quoteIn * base.reserve) / quote.reserve;
-  if (baseIn === 0n) throw new Error(`$${notional} is no ${base.symbol}`);
-  const quoteOut = getAmountOut(baseIn, base.reserve, quote.reserve);
-  const sellAllIn = quoteOut - gasCostQuoteRaw;
-  const sell: ExecutionQuote = {
-    side: 'sell',
-    notional: notional.toString(),
-    tokenIn: base.symbol,
-    amountIn: formatUnits(baseIn, base),
-    tokenOut: quote.symbol,
-    amountOut: formatUnits(quoteOut, quote),
-    executionPrice: formatPrice(quoteOut, quote, baseIn, base),
-    // The fee is taken in the base token; shown at mid in the quote token.
-    lpFee: formatUnits((fee(baseIn) * quote.reserve) / base.reserve, quote),
-    slippageBps: slippageBps(quoteOut, baseIn, -1n),
-    allInPrice: formatPrice(sellAllIn, quote, baseIn, base),
-    allInSlippageBps: slippageBps(sellAllIn, baseIn, -1n),
-  };
-
-  return [buy, sell];
 }
 
 /**
- * Gas estimate plus buy and sell quotes for every ticket size, from the
- * pool's reserves and the current gas price. Pure, in-memory bigint math.
+ * Gas estimate plus a buy and a sell quote per ticket size, for any venue:
+ * `swap` simulates the exact-input swap in memory.
+ *
+ * - `buy`: pay `notional` quote tokens, receive base tokens.
+ * - `sell`: sell the base tokens worth `notional` at mid, receive quote tokens.
+ */
+export function buildExecutionQuotes(opts: {
+  base: Token;
+  quote: Token;
+  mid: Mid;
+  lpFeeBps: number;
+  gasPriceWei: bigint;
+  swap: ExactInputSwap;
+  ticketSizes?: readonly number[];
+}): ExecutionQuotes {
+  const { base, quote, mid, swap } = opts;
+  const { gas, costQuoteRaw } = estimateGas(opts.gasPriceWei, mid, quote);
+  const quotes = (opts.ticketSizes ?? TICKET_SIZES).flatMap((notional) => {
+    const quoteIn = BigInt(notional) * 10n ** BigInt(quote.decimals);
+    const baseIn = (quoteIn * mid.base) / mid.quote;
+    if (baseIn === 0n) throw new Error(`$${notional} is no ${base.symbol}`);
+    const q = (side: 'buy' | 'sell', amountIn: bigint) =>
+      buildQuote(
+        side,
+        notional,
+        base,
+        quote,
+        mid,
+        swap(side, amountIn),
+        costQuoteRaw,
+      );
+    return [q('buy', quoteIn), q('sell', baseIn)];
+  });
+  return { lpFeeBps: opts.lpFeeBps, gas, quotes };
+}
+
+/**
+ * Uniswap V2 quotes from the pair's reserves: `getAmountOut` with the 0.3%
+ * LP fee. Pure, in-memory bigint math.
  */
 export function executionQuotes(
   base: Side,
   quote: Side,
   gasPriceWei: bigint,
   ticketSizes: readonly number[] = TICKET_SIZES,
-): { lpFeeBps: number; gas: GasEstimate; quotes: ExecutionQuote[] } {
-  const { gas, costQuoteRaw } = estimateGas(gasPriceWei, base, quote);
-  return {
+): ExecutionQuotes {
+  return buildExecutionQuotes({
+    base,
+    quote,
+    mid: { quote: quote.reserve, base: base.reserve },
     lpFeeBps: Number(LP_FEE_BPS),
-    gas,
-    quotes: ticketSizes.flatMap((n) =>
-      quoteTicket(n, base, quote, costQuoteRaw),
-    ),
-  };
+    gasPriceWei,
+    ticketSizes,
+    swap: (side, amountIn) => {
+      const [rIn, rOut] =
+        side === 'buy'
+          ? [quote.reserve, base.reserve]
+          : [base.reserve, quote.reserve];
+      return {
+        amountIn,
+        amountOut: getAmountOut(amountIn, rIn, rOut),
+        feeAmount: (amountIn * LP_FEE_BPS) / BPS,
+      };
+    },
+  });
 }

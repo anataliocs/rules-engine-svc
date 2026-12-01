@@ -56,7 +56,11 @@ describe('getAmountOut', () => {
 
 describe('estimateGas', () => {
   it('prices gasUnits × gasPrice in the quote token at mid', () => {
-    const { gas, costQuoteRaw } = estimateGas(10n * GWEI, base, quote);
+    const { gas, costQuoteRaw } = estimateGas(
+      10n * GWEI,
+      { quote: quote.reserve, base: base.reserve },
+      quote,
+    );
     // 130k × 10 gwei = 0.0013 ETH × 2000 = 2.60 USDC
     expect(gas).toEqual({
       gasPriceWei: '10000000000',
@@ -91,12 +95,17 @@ describe('executionQuotes', () => {
       tokenOut: 'WETH',
       amountOut: '0.498251621566649025',
       executionPrice: '2007.018054',
+      spotDelta: '7.018054',
       lpFee: '3.000000',
-      // 30 bps fee + ~5 bps impact (1000 / 2M)
+      // The curve alone: ~Δx / x = 1000 / 2M = 5 bps
+      priceImpactBps: '4.98',
+      // 30 bps fee + ~5 bps impact
       slippageBps: '35.09',
       // (1000 + 2.60 gas) / 0.49825… WETH
       allInPrice: '2012.236301',
       allInSlippageBps: '61.18',
+      // What leaves the wallet: 1000 USDC + 2.60 of gas
+      allInAmount: '1002.600000',
     });
   });
 
@@ -109,11 +118,15 @@ describe('executionQuotes', () => {
       tokenOut: 'USDC',
       amountOut: '996.503243',
       executionPrice: '1993.006486',
+      spotDelta: '-6.993514',
       lpFee: '3.000000',
+      priceImpactBps: '4.98',
       slippageBps: '34.96',
       // (996.50 - 2.60 gas) / 0.5 WETH
       allInPrice: '1987.806486',
       allInSlippageBps: '60.96',
+      // Net proceeds: 996.50 USDC - 2.60 of gas
+      allInAmount: '993.903243',
     });
   });
 
@@ -134,8 +147,6 @@ describe('executionQuotes', () => {
 
   it('throws when a ticket would get nothing out, so the update is skipped', () => {
     const dust: Side = { ...base, reserve: 1n };
-    expect(() => executionQuotes(dust, quote, GWEI)).toThrow(
-      '$10 buys no WETH',
-    );
+    expect(() => executionQuotes(dust, quote, GWEI)).toThrow('$10 is no WETH');
   });
 });

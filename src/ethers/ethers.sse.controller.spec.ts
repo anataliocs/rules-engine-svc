@@ -1,10 +1,16 @@
 import { Test } from '@nestjs/testing';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { firstValueFrom, Subscription, take, toArray } from 'rxjs';
 import {
   EthersSdkService,
+  LiquidityChangeListener,
   PairReserves,
+  PoolLog,
+  SwapListener,
   SyncListener,
   SyncLog,
+  V3PriceState,
 } from '../etherssdk/ethers.sdk.service';
 import { SpotPrice } from './dto/spot-price';
 import { SWAP_GAS_UNITS, TICKET_SIZES } from './execution-quotes';
@@ -12,11 +18,13 @@ import {
   EthersService,
   spotPrice,
   UNISWAP_V2_USDC_WETH_PAIR,
+  UNISWAP_V3_USDC_WETH_POOL,
   USDC_WETH,
 } from './ethers.service';
 import EthersSseController, {
   SPOT_PRICE_RETRY_BASE_MS,
 } from './ethers.sse.controller';
+import { getSqrtRatioAtTick } from './uniswap-v3-math';
 
 /** Recorded mainnet reserves (USDC 6 decimals, WETH 18) → 1667.135151 USDC per WETH. */
 const R0 = 8305330471917n;
@@ -27,6 +35,29 @@ const weth = (n: number) => BigInt(n) * 10n ** 18n;
 
 const BLOCK = 26531503;
 const GAS_PRICE = 2n * 10n ** 9n; // 2 gwei
+
+/** Recorded mainnet USDC/WETH 0.05% V3 pool (see uniswap-v3-math.spec.ts). */
+const V3 = JSON.parse(
+  readFileSync(
+    join(__dirname, '__fixtures__', 'uniswap-v3-usdc-weth-pool.json'),
+    'utf8',
+  ),
+) as {
+  state: { sqrtPriceX96: string; tick: number; liquidity: string };
+  words: Record<string, string>;
+  liquidityNet: Record<string, string>;
+  quotes: {
+    zeroForOne: boolean;
+    amountIn: string;
+    amountOut: string;
+    sqrtPriceX96After: string;
+  }[];
+};
+const V3_STATE: V3PriceState = {
+  sqrtPriceX96: BigInt(V3.state.sqrtPriceX96),
+  tick: V3.state.tick,
+  liquidity: BigInt(V3.state.liquidity),
+};
 
 /**
  * In-memory stand-in for `EthersSdkService`: `sync()` plays a `Sync` log to
@@ -70,8 +101,72 @@ class FakeEthersSdk {
     this.listeners.forEach((l) => l(reserve0, reserve1, full));
   }
 
+  // Uniswap V3 pool, backed by the recorded mainnet state.
+  readonly v3PoolAddress = UNISWAP_V3_USDC_WETH_POOL;
+  readonly swapListeners = new Set<SwapListener>();
+  readonly liquidityListeners = new Set<LiquidityChangeListener>();
+  v3Tokens = { ...this.tokens };
+  slot0: V3PriceState = V3_STATE;
+  readonly words = new Map(
+    Object.entries(V3.words).map(([w, v]) => [Number(w), BigInt(v)]),
+  );
+  readonly liquidityNet = new Map(
+    Object.entries(V3.liquidityNet).map(([t, v]) => [Number(t), BigInt(v)]),
+  );
+
+  getV3PoolConfig = jest.fn(() =>
+    Promise.resolve({ ...this.v3Tokens, fee: 500, tickSpacing: 10 }),
+  );
+  getSlot0 = jest.fn<Promise<V3PriceState>, [blockTag?: number]>(() =>
+    Promise.resolve(this.slot0),
+  );
+  getTickBitmap = jest.fn((wordPos: number) =>
+    Promise.resolve(this.words.get(wordPos) ?? 0n),
+  );
+  getTickLiquidityNet = jest.fn((tick: number) =>
+    Promise.resolve(this.liquidityNet.get(tick) ?? 0n),
+  );
+  onSwap = jest.fn((listener: SwapListener) => {
+    this.swapListeners.add(listener);
+    return Promise.resolve();
+  });
+  offSwap = jest.fn((listener: SwapListener) => {
+    this.swapListeners.delete(listener);
+    return Promise.resolve();
+  });
+  onLiquidityChange = jest.fn((listener: LiquidityChangeListener) => {
+    this.liquidityListeners.add(listener);
+    return Promise.resolve();
+  });
+  offLiquidityChange = jest.fn((listener: LiquidityChangeListener) => {
+    this.liquidityListeners.delete(listener);
+    return Promise.resolve();
+  });
+
+  swap(state: Partial<V3PriceState>, log: Partial<PoolLog> = {}) {
+    const full: PoolLog = {
+      blockNumber: BLOCK + 1,
+      transactionHash: '0xswap',
+      logIndex: 0,
+      ...log,
+    };
+    this.swapListeners.forEach((l) => l({ ...V3_STATE, ...state }, full));
+  }
+
+  mint(log: Partial<PoolLog> = {}) {
+    const full: PoolLog = {
+      blockNumber: BLOCK + 1,
+      transactionHash: '0xmint',
+      logIndex: 0,
+      ...log,
+    };
+    this.liquidityListeners.forEach((l) => l('Mint', full));
+  }
+
   disconnect() {
     this.listeners.clear();
+    this.swapListeners.clear();
+    this.liquidityListeners.clear();
     this.disconnectListeners.forEach((l) => l());
   }
 }
@@ -165,10 +260,16 @@ describe('EthersSseController', () => {
       tokenOut: 'WETH',
       amountOut: '0.005980311806399071',
       executionPrice: '1672.153614',
+      // 1672.153614 - 1667.135151 spot
+      spotDelta: '5.018462',
       lpFee: '0.030000',
+      // $10 against $8.3M of USDC barely moves the curve
+      priceImpactBps: '0.01',
       slippageBps: '30.10',
       allInPrice: '1744.633948',
       allInSlippageBps: '464.86',
+      // 10 USDC + 0.433455 of gas
+      allInAmount: '10.433455',
     });
   });
 
@@ -465,5 +566,228 @@ describe('EthersSseController', () => {
     };
     await expect(compile()).resolves.toBeUndefined();
     expect(service.pair).toBe(USDC_WETH);
+  });
+
+  describe('Uniswap V3', () => {
+    /** The tick whose range holds `sqrtPriceX96`, searched from the recorded tick. */
+    const tickAt = (sqrtPriceX96: bigint) => {
+      let tick = V3_STATE.tick;
+      while (getSqrtRatioAtTick(tick) > sqrtPriceX96) tick--;
+      while (getSqrtRatioAtTick(tick + 1) <= sqrtPriceX96) tick++;
+      return tick;
+    };
+    /** The pool after the recorded $10 USDC → WETH swap: same tick, lower price. */
+    const AFTER_10_BUY = BigInt(V3.quotes[0].sqrtPriceX96After);
+    /** After the recorded $250k WETH → USDC swap, which crosses initialized ticks. */
+    const AFTER_BIG_SELL = BigInt(
+      V3.quotes[V3.quotes.length - 1].sqrtPriceX96After,
+    );
+
+    it('hydrates from slot0 at the latest block: exact mid price, tick range and liquidity range', async () => {
+      const { data } = await firstValueFrom(controller.ethUsdcV3Price());
+
+      expect(sdk.getSlot0).toHaveBeenCalledWith(BLOCK);
+      expect(data).toMatchObject({
+        pool: UNISWAP_V3_USDC_WETH_POOL,
+        baseToken: 'WETH',
+        quoteToken: 'USDC',
+        feePips: 500,
+        tickSpacing: 10,
+        sqrtPriceX96: V3.state.sqrtPriceX96,
+        tick: 202193,
+        liquidity: V3.state.liquidity,
+        // The tick-spacing bucket, and the nearest initialized ticks around
+        // the price (here the same: both bounding ticks are initialized).
+        tickRange: { tickLower: 202190, tickUpper: 202200 },
+        liquidityRange: { tickLower: 202190, tickUpper: 202200 },
+        source: 'slot0',
+        blockNumber: BLOCK,
+        transactionHash: null,
+        logIndex: null,
+        lpFeeBps: 5,
+      });
+      // price = 2^192 / sqrtPriceX96² · 10^(18-6)
+      const float = (2 ** 192 / Number(V3_STATE.sqrtPriceX96) ** 2) * 1e12;
+      expect(Number(data.price) / float).toBeCloseTo(1, 9);
+      // A higher tick is a lower ETH price: the price sits inside its range.
+      const { priceLow, priceHigh } = data.tickRange;
+      expect(Number(priceLow)).toBeLessThan(Number(data.price));
+      expect(Number(data.price)).toBeLessThan(Number(priceHigh));
+    });
+
+    it('quotes each ticket size with the same output as mainnet QuoterV2', async () => {
+      const { data } = await firstValueFrom(controller.ethUsdcV3Price());
+
+      expect(data.quotes.map((q) => `${q.side}:${q.notional}`)).toEqual(
+        TICKET_SIZES.flatMap((n) => [`buy:${n}`, `sell:${n}`]),
+      );
+      // Recorded: QuoterV2 gives 0.006032366900282378 WETH for 10 USDC.
+      expect(data.quotes[0]).toMatchObject({
+        side: 'buy',
+        amountIn: '10.000000',
+        amountOut: '0.006032366900282378',
+        // 0.05% of 10 USDC
+        lpFee: '0.005000',
+        ticksCrossed: 0,
+      });
+      for (const q of data.quotes) {
+        // Fee 5 bps + price impact ≥ 0
+        expect(Number(q.slippageBps)).toBeGreaterThanOrEqual(5);
+        expect(Number(q.priceImpactBps)).toBeGreaterThanOrEqual(0);
+        expect(Number(q.allInSlippageBps)).toBeGreaterThan(
+          Number(q.slippageBps),
+        );
+        expect(Math.sign(Number(q.spotDelta))).toBe(q.side === 'buy' ? 1 : -1);
+      }
+    });
+
+    it('subscribes to Swap, Mint and Burn before reading slot0', async () => {
+      await firstValueFrom(controller.ethUsdcV3Price());
+
+      expect(sdk.onSwap.mock.invocationCallOrder[0]).toBeLessThan(
+        sdk.getSlot0.mock.invocationCallOrder[0],
+      );
+      expect(sdk.onLiquidityChange.mock.invocationCallOrder[0]).toBeLessThan(
+        sdk.getSlot0.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('pushes the state from each Swap log, and drops anything not newer on chain', async () => {
+      const events = firstValueFrom(
+        controller.ethUsdcV3Price().pipe(take(3), toArray()),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+
+      sdk.swap(
+        { sqrtPriceX96: AFTER_10_BUY },
+        { blockNumber: BLOCK + 1, transactionHash: '0x01' },
+      );
+      // At or before the snapshot block: already included in it.
+      sdk.swap({ sqrtPriceX96: AFTER_BIG_SELL }, { blockNumber: BLOCK });
+      sdk.swap(
+        { sqrtPriceX96: AFTER_BIG_SELL, tick: tickAt(AFTER_BIG_SELL) },
+        { blockNumber: BLOCK + 2, logIndex: 4 },
+      );
+
+      const [, first, second] = await events;
+      expect(first.data).toMatchObject({
+        source: 'Swap',
+        sqrtPriceX96: AFTER_10_BUY.toString(),
+        tick: V3_STATE.tick,
+        blockNumber: BLOCK + 1,
+        transactionHash: '0x01',
+        logIndex: 0,
+      });
+      expect(Number(first.data.price)).toBeGreaterThan(0);
+      expect(second.data).toMatchObject({
+        sqrtPriceX96: AFTER_BIG_SELL.toString(),
+        tick: tickAt(AFTER_BIG_SELL),
+        logIndex: 4,
+      });
+      // The sell raised token1/token0 into a higher tick range: ETH got cheaper.
+      expect(second.data.tickRange.tickLower).toBeGreaterThan(202190);
+      expect(Number(second.data.price)).toBeLessThan(Number(first.data.price));
+    });
+
+    it('reads tick state once and reuses it across Swaps', async () => {
+      const events = firstValueFrom(
+        controller.ethUsdcV3Price().pipe(take(2), toArray()),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      const reads =
+        sdk.getTickBitmap.mock.calls.length +
+        sdk.getTickLiquidityNet.mock.calls.length;
+      expect(reads).toBeGreaterThan(0);
+
+      sdk.swap({ sqrtPriceX96: AFTER_10_BUY });
+      await events;
+
+      expect(
+        sdk.getTickBitmap.mock.calls.length +
+          sdk.getTickLiquidityNet.mock.calls.length,
+      ).toBe(reads);
+    });
+
+    it('re-reads slot0 and the tick state at the block of a Mint', async () => {
+      const events = firstValueFrom(
+        controller.ethUsdcV3Price().pipe(take(2), toArray()),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      const bitmapReads = sdk.getTickBitmap.mock.calls.length;
+
+      // Liquidity added in range: no Swap reports it.
+      sdk.slot0 = { ...V3_STATE, liquidity: V3_STATE.liquidity * 2n };
+      sdk.mint({ blockNumber: BLOCK + 3, transactionHash: '0xmint' });
+
+      const [, minted] = await events;
+      expect(sdk.getSlot0).toHaveBeenLastCalledWith(BLOCK + 3);
+      expect(minted.data).toMatchObject({
+        source: 'Mint',
+        blockNumber: BLOCK + 3,
+        transactionHash: '0xmint',
+        logIndex: null,
+        liquidity: (V3_STATE.liquidity * 2n).toString(),
+      });
+      expect(sdk.getTickBitmap.mock.calls.length).toBeGreaterThan(bitmapReads);
+    });
+
+    it('skips a Swap it cannot quote and keeps streaming', async () => {
+      const events = firstValueFrom(
+        controller.ethUsdcV3Price().pipe(take(2), toArray()),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+
+      sdk.swap({ liquidity: 0n }, { blockNumber: BLOCK + 1 });
+      sdk.swap({ sqrtPriceX96: AFTER_10_BUY }, { blockNumber: BLOCK + 2 });
+
+      const [snapshot, next] = await events;
+      expect(snapshot.data.source).toBe('slot0');
+      expect(next.data.blockNumber).toBe(BLOCK + 2);
+    });
+
+    it('shares one subscription and removes its listeners once the last client leaves', async () => {
+      const a = controller.ethUsdcV3Price().subscribe();
+      const b = controller.ethUsdcV3Price().subscribe();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(sdk.onSwap).toHaveBeenCalledTimes(1);
+      expect(sdk.swapListeners.size).toBe(1);
+
+      a.unsubscribe();
+      b.unsubscribe();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(sdk.swapListeners.size).toBe(0);
+      expect(sdk.liquidityListeners.size).toBe(0);
+    });
+
+    it('resubscribes after a disconnect with a fresh slot0 read', async () => {
+      const events: string[] = [];
+      const sub = controller
+        .ethUsdcV3Price()
+        .subscribe(({ data }) =>
+          events.push(`${data.source}:${data.sqrtPriceX96}`),
+        );
+      await jest.advanceTimersByTimeAsync(0);
+
+      sdk.disconnect();
+      sdk.slot0 = { ...V3_STATE, sqrtPriceX96: AFTER_10_BUY };
+      await jest.advanceTimersByTimeAsync(SPOT_PRICE_RETRY_BASE_MS);
+
+      expect(sdk.onSwap).toHaveBeenCalledTimes(2);
+      expect(events).toEqual([
+        `slot0:${V3_STATE.sqrtPriceX96}`,
+        `slot0:${AFTER_10_BUY}`,
+      ]);
+      sub.unsubscribe();
+    });
+
+    it('refuses to start against a V3 pool that does not hold USDC/WETH', async () => {
+      sdk.v3Tokens = {
+        token0: USDC_WETH.token1.address,
+        token1: USDC_WETH.token0.address,
+      };
+      await expect(compile()).rejects.toThrow(
+        `V3 pool ${UNISWAP_V3_USDC_WETH_POOL} holds ${USDC_WETH.token1.address}/${USDC_WETH.token0.address}, expected USDC/WETH`,
+      );
+    });
   });
 });

@@ -20,6 +20,7 @@ import {
 } from './support/coinbase-stubs';
 import {
   deployMockPair,
+  deployMockV3Pool,
   EthersAnvil,
   RECORDED_PRICE,
   RECORDED_RESERVES,
@@ -70,7 +71,7 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
     proxy = await TcpProxy.start(anvil.wsUrl);
     restoreEnv.push(
       useCoinbaseWiremock(wiremock),
-      useEthersAnvil(proxy.wsUrl, pair),
+      useEthersAnvil(proxy.wsUrl, pair, await deployMockV3Pool(anvil)),
     );
   }, 120_000);
 
