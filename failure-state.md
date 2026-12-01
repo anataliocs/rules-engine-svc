@@ -15,6 +15,8 @@ only pinned down by running the spec in a loop.
 | 1 | `provider destroyed; cancelled request (operation="eth_unsubscribe")` fails tests at `app.close()` | App bug (ethers internals) | Fixed in `src/etherssdk/ethers.sdk.service.ts` |
 | 2 | `setReserves` transaction intermittently reverts (out of gas) | Test bug (gas estimate depends on the block timestamp) | Fixed in `test/support/ethers-anvil.ts` |
 | 3 | Jest doesn't exit after the run | Test bug (a socket leaked on a failed boot) | Fixed in `test/ethers.e2e-spec.ts` |
+| 4 | Under 1.5 s of HTTP latency, the first `Sync` after subscribing is missed by the subscription | App bug (subscription not yet live on the node; found by `test/ethers-chaos.e2e-spec.ts`) | Fixed in `src/etherssdk/ethers.sdk.service.ts` |
+| 5 | Chaos tests pass or fail depending on timing | Test bugs (stale journal entries; receipt polling inside a timed race) | Fixed in `test/ethers-chaos.e2e-spec.ts` |
 
 ---
 
@@ -157,6 +159,52 @@ to fail.
 
 ---
 
+## 4. A `Sync` mined right after subscribing falls in a gap
+
+Found by the chaos suite (`test/ethers-chaos.e2e-spec.ts`), which sends reads
+over HTTP through WireMock and the WebSocket through Toxiproxy.
+
+**Symptom.** "1500 ms of latency on eth_blockNumber" failed about 4 runs in
+6. It mines a `Sync` while the snapshot's slow `eth_blockNumber` is in
+flight, and expects the `Sync` to be pushed at once. Instead, the first event
+came about 1.5 s later: the delayed snapshot, already carrying the new
+reserves. Timing each step showed `syncListenerCount() === 1` true at 0 ms
+and the transaction sent at 2 ms, but no `Sync` notification ever arrived.
+
+**Root cause.** `contract.on('Sync')` resolves once ethers has *sent*
+`eth_subscribe`, and ethers' listener count is local bookkeeping. The node
+delivers logs only once it has processed the subscription. Before the HTTP
+read transport, the snapshot read went over the same socket after
+`eth_subscribe`, so the node saw them in order. With reads over HTTP,
+`eth_blockNumber` can be answered before the subscription is live. A `Sync`
+mined in between is in neither: not in the snapshot (read before it), and
+not delivered (subscription not yet active). In the test the slow snapshot
+happened to cover it; with a fast snapshot it would be lost until the next
+`Sync`.
+
+**Fix.** `GuardedWebSocketProvider` tracks in-flight `eth_subscribe` requests,
+and `listen()` (behind `onSync`, `onSwap`, `onLiquidityChange`) resolves only
+once they are confirmed. The streams already take their snapshot after those
+resolve, so the snapshot is now always read after the subscription is live.
+Tests that must know the subscription is live wait for the first snapshot
+(or its `eth_blockNumber` in the WireMock journal), not `syncListenerCount()`.
+
+## 5. Chaos tests that depended on timing
+
+- **Stale journal entries.** "V3 tick reads get … after a Mint" waited for a
+  `tickBitmap` request in the WireMock journal, then removed the fault stub.
+  The journal still held the start-up tick reads, so the wait returned at
+  once and the stub was gone before the `Mint` was processed. A direct call
+  under the stub proved the fault worked (`socket hang up` × 3). Fix:
+  `wiremock.resetRequests()` after the first event.
+- **Receipt polling inside a timed race.** The latency test asserted the
+  first event within 1.5 s of subscribing, but that window included viem's
+  receipt polling (`anvil.confirm`). Fix: `sendSetReserves` (anvil mines on
+  submission, no polling), and assert on the journal (no `getReserves` yet)
+  instead of the wall clock.
+
+---
+
 ## Known limits (not bugs, not covered)
 
 - **Chain reorgs.** A `Sync` log later removed by a reorg (`removed: true`) is
@@ -166,7 +214,8 @@ to fail.
 - **A silent, half-open socket.** A connection that stays open but stops
   delivering messages isn't detected. Only a `close` triggers a reconnect. A
   heartbeat (for example, a periodic `eth_blockNumber` with a timeout) would
-  cover it.
+  cover it. Toxiproxy's `timeout` toxic (`attributes: { timeout: 0 }`)
+  reproduces this in `test/ethers-chaos.e2e-spec.ts`'s setup.
 - **Pending requests on a dropped socket** never settle, because ethers doesn't
   reject them. The stream doesn't wait on them: it errors via `onDisconnect`
   and resubscribes on the new socket.

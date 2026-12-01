@@ -26,6 +26,8 @@ export const DEFAULT_WS_RPC_URL = 'wss://ethereum-rpc.publicnode.com';
         v3PoolAddress:
           configService.get<string>('ETHERS_V3_POOL_ADDRESS') ??
           UNISWAP_V3_USDC_WETH_POOL,
+        httpRpcUrl:
+          configService.get<string>('ETHERS_HTTP_RPC_URL') || undefined,
       }),
       inject: [ConfigService],
     }),

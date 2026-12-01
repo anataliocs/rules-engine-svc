@@ -48,11 +48,17 @@ export const RECORDED_ETH_USDC = JSON.parse(
   ),
 ) as RecordedProduct;
 
-/** Starts WireMock with the recorded Coinbase stubs and waits until healthy. */
-export async function startCoinbaseWiremock(): Promise<StartedWiremockContainer> {
-  const wiremock = await new WiremockContainer(WIREMOCK_IMAGE)
-    .withMappings(MOCKS_DIR)
-    .start();
+/**
+ * Starts WireMock with the recorded Coinbase stubs and waits until healthy.
+ * `configure` can add to the container first, e.g. a Docker network and the
+ * JSON-RPC proxy mapping (`test/support/rpc-faults.ts`).
+ */
+export async function startCoinbaseWiremock(
+  configure: (container: WiremockContainer) => WiremockContainer = (c) => c,
+): Promise<StartedWiremockContainer> {
+  const wiremock = await configure(
+    new WiremockContainer(WIREMOCK_IMAGE).withMappings(MOCKS_DIR),
+  ).start();
   await wiremock.waitUntilReady();
   return wiremock;
 }

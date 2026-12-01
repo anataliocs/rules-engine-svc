@@ -181,6 +181,17 @@ skipped failures, and the shared poll.
 - Any spec that boots `AppModule` must start WireMock **and** anvil
   (`startEthersUpstream()` in `test/support/ethers-anvil.ts`), because every SDK
   calls out in `onModuleInit`. Otherwise the ethers SDK would reach mainnet.
+- **Chaos tests** (`test/ethers-chaos.e2e-spec.ts`): anvil, WireMock and
+  Toxiproxy (`@testcontainers/toxiproxy`, image pinned in `ws-faults.ts`) on one
+  `Network`. The app's HTTP reads (`ETHERS_HTTP_RPC_URL`) go through WireMock's
+  `/rpc` proxy (`PROXY_TO_ANVIL`, priority 100, loaded with `withMapping` so
+  `reset()` keeps it); the WebSocket goes through Toxiproxy. Inject per test:
+  `failCalls(callsTo(method) | contractCalls(SELECTORS.x), response)` at
+  priority 1, `failOnce(...)` for a scenario that clears after one request,
+  `delayedProxy(ms)`, and `addToxic(ws, wsLatency | wsCutAfter | wsResetPeer)`.
+  `afterEach`: `removeAllToxics`, `app.close()`, `wiremock.reset()`. Never
+  fault `eth_chainId` (checked at boot). Call `wiremock.resetRequests()` before
+  counting calls, so start-up reads don't count.
 - WebSocket upstreams (the ethers feed) can't use WireMock. Use anvil
   (`@hellaweb3/foundryanvil-testcontainers-nodejs`, image pinned in
   `ethers-anvil.ts`) with `MockUniswapV2Pair` and `MockUniswapV3Pool`
@@ -188,8 +199,12 @@ skipped failures, and the shared poll.
   `Swap`/`Mint` logs. The V3 pool is deployed with the recorded mainnet state
   and ticks; deploy a fresh one per test when a test mints. Cut the socket with `test/support/tcp-proxy.ts`
   (`dropConnections()`). Before mining a tx a test expects to receive, wait
-  for the subscription to exist (`sdk.syncListenerCount() === 1`,
-  `sdk.swapListenerCount() === 1`, or the first snapshot event). Poll with `waitFor`, never fixed sleeps.
+  for the subscription to be live: the first snapshot event (or, in the chaos
+  suite, its `eth_blockNumber` in the WireMock journal). `syncListenerCount()`
+  / `swapListenerCount()` are ethers' local counts: true before the node has
+  confirmed `eth_subscribe` (failure-state.md #4). They're fine once the first
+  event arrived. To race a deliberately slow read, mine with
+  `sendSetReserves` (no receipt polling). Poll with `waitFor`, never fixed sleeps.
 - A test that expects `app.init()` to fail must still `app.close()`: Nest skips
   shutdown hooks on a failed init, and the leaked socket keeps Jest from exiting.
   `failure-state.md` lists the bugs the e2e suite has caught.
@@ -240,6 +255,14 @@ skipped failures, and the shared poll.
   (`distinctUntilChanged` sees a change). Clients must update rows by `start`
   and not assume `start` only increases.
 
+- `contract.on()` resolves when `eth_subscribe` is sent, not confirmed. The
+  SDK's `listen()` waits for `subscriptionsConfirmed()` so a snapshot read over
+  HTTP can't be answered before the subscription is live. Keep that wait.
+- With `ETHERS_HTTP_RPC_URL`, the HTTP provider uses `batchMaxCount: 1` (one
+  method's failure can't fail unrelated batched calls), `staticNetwork` (no
+  `eth_chainId` polling) and `HTTP_RPC_TIMEOUT_MS` (ethers' default is 5 min,
+  which would stall a stream's `concatMap`). ethers retries 429 itself, but
+  not 503 or network errors.
 - ethers v6 `WebSocketProvider` doesn't reconnect (its `onclose` is
   commented out). A dropped socket silently stops subscriptions, and pending
   requests never settle. `EthersSdkService` handles this. Don't swap it for a
@@ -274,4 +297,5 @@ skipped failures, and the shared poll.
 | `COINBASE_EXCHANGE_API_BASE_URL` | Override Coinbase Exchange API URL (e2e: WireMock) |
 | `ETHERS_WS_RPC_URL` | Ethereum WebSocket RPC URL (default `wss://ethereum-rpc.publicnode.com`; e2e: anvil via TCP proxy). May contain a key, so only its host is logged |
 | `ETHERS_PAIR_ADDRESS` | Uniswap V2 pair (default USDC/WETH `0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc`; must hold USDC/WETH or boot fails) |
+| `ETHERS_HTTP_RPC_URL` | Optional HTTP JSON-RPC URL (same chain, checked at boot) for reads; subscriptions stay on the WebSocket. Only its host is logged. Chaos e2e: WireMock `/rpc` |
 | `ETHERS_V3_POOL_ADDRESS` | Uniswap V3 pool (default USDC/WETH 0.05% `0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640`; must hold USDC/WETH or boot fails; fee and tick spacing are read from it) |

@@ -215,6 +215,9 @@ importers:
       '@nestjs/testing':
         specifier: ^11.0.21
         version: 11.1.28(@nestjs/common@11.1.28(reflect-metadata@0.2.2)(rxjs@7.8.2)(supports-color@8.1.1))(@nestjs/core@11.1.28)(@nestjs/platform-express@11.1.28)
+      '@testcontainers/toxiproxy':
+        specifier: 12.2.2
+        version: 12.2.2(bare-buffer@3.7.3)(supports-color@8.1.1)
       '@types/express':
         specifier: ^5.0.6
         version: 5.0.6
@@ -1121,6 +1124,9 @@ packages:
 
   '@sinonjs/fake-timers@15.4.0':
     resolution: {integrity: sha512-DsG+8/LscQIQg68J6Ef3dv10u6nVyetYn923s3/sus5eaGfTo1of5WMZSLf0UJc9KDuKPilPH0UDJCjvNbDNCA==}
+
+  '@testcontainers/toxiproxy@12.2.2':
+    resolution: {integrity: sha512-JMlmOuPS5PNu54TvuZ57GMw6G7MpMzWhN9m3Ttg/XjTzCk5LmoPefIHP1pKZOkTlMTcbeIHfQHtw5s8qX/PSLQ==}
 
   '@tokenizer/inflate@0.4.1':
     resolution: {integrity: sha512-2mAv+8pkG6GIZiF1kNg1jAjh27IDxEPKwdGul3snfztFerfPGI1LjDezZp3i7BElXompqEtPmoPx6c2wgtWsOA==}
@@ -3517,6 +3523,10 @@ packages:
     resolution: {integrity: sha512-dRXchy+C0IgK8WPC6xvCHFRIWYUbqqdEIKPaKo/AcTUNzwLTK6AH7RjdLWsEZcAN/TBdtfUw3PYEgPr5VPr6ww==}
     engines: {node: '>=14.16'}
 
+  toxiproxy-node-client@4.1.0:
+    resolution: {integrity: sha512-hdCvgbS6fUtzxPzrbvvE7MZ7dl5dt+c4c0d4T2G1I+clz3QEmjEvIpzObyojUY3WNdDuoYI7sT4kcTqgUVyXAQ==}
+    engines: {node: '>=18'}
+
   trading-signals@8.4.1:
     resolution: {integrity: sha512-XVXaHgS92L5dKomlBai9Nic3h4TGxp762WObuKZL2eDPornanFQtzWEjc6NEJ7i2nZhYXBTjr5YCkZetvboQZQ==}
 
@@ -4838,6 +4848,16 @@ snapshots:
   '@sinonjs/fake-timers@15.4.0':
     dependencies:
       '@sinonjs/commons': 3.0.1
+
+  '@testcontainers/toxiproxy@12.2.2(bare-buffer@3.7.3)(supports-color@8.1.1)':
+    dependencies:
+      testcontainers: 12.2.2(bare-buffer@3.7.3)(supports-color@8.1.1)
+      toxiproxy-node-client: 4.1.0
+    transitivePeerDependencies:
+      - bare-abort-controller
+      - bare-buffer
+      - react-native-b4a
+      - supports-color
 
   '@tokenizer/inflate@0.4.1(supports-color@8.1.1)':
     dependencies:
@@ -7542,6 +7562,8 @@ snapshots:
       '@borewit/text-codec': 0.2.2
       '@tokenizer/token': 0.3.0
       ieee754: 1.2.1
+
+  toxiproxy-node-client@4.1.0: {}
 
   trading-signals@8.4.1: {}
 

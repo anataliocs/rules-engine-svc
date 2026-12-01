@@ -2,6 +2,8 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import {
   Contract,
   ContractEventPayload,
+  FetchRequest,
+  JsonRpcProvider,
   Network,
   WebSocketProvider,
 } from 'ethers';
@@ -41,6 +43,12 @@ export const UNISWAP_V3_POOL_ABI = [
   'event Mint(address sender, address indexed owner, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount, uint256 amount0, uint256 amount1)',
   'event Burn(address indexed owner, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount, uint256 amount0, uint256 amount1)',
 ] as const;
+
+/**
+ * Timeout of one HTTP JSON-RPC request. ethers' default is 5 minutes, which
+ * would stall a stream's `concatMap` behind one hung request.
+ */
+export const HTTP_RPC_TIMEOUT_MS = 10_000;
 
 /** First reconnect delay after the WebSocket closes. It doubles per failed attempt. */
 export const RECONNECT_BASE_DELAY_MS = 1000;
@@ -99,22 +107,41 @@ export type LiquidityChangeListener = (
 ) => void;
 
 /**
- * `WebSocketProvider` whose requests can't become unhandled rejections.
+ * `WebSocketProvider` that can tell when its subscriptions are live, and
+ * whose requests can't become unhandled rejections.
  *
  * ethers sends some requests fire-and-forget: removing the last listener
  * sends `eth_unsubscribe` without handling the result. If the provider is
  * destroyed (shutdown) or the socket drops before the reply, ethers rejects
  * that request and nothing catches it. Callers of `send` still get the
  * rejection; only the unhandled copy is silenced.
+ *
+ * `contract.on()` resolves once `eth_subscribe` is *sent*, not confirmed.
+ * Until the node confirms it, logs mined are not delivered, and a snapshot
+ * read over another transport (HTTP) can be answered first: an update in
+ * between would be in neither. `subscriptionsConfirmed()` closes that gap.
  */
 class GuardedWebSocketProvider extends WebSocketProvider {
+  private readonly subscribing = new Set<Promise<unknown>>();
+
   override send(
     method: string,
     params: Array<unknown> | Record<string, unknown>,
   ): Promise<any> {
     const result = super.send(method, params);
     result.catch(() => undefined);
+    if (method === 'eth_subscribe') {
+      this.subscribing.add(result);
+      result
+        .finally(() => this.subscribing.delete(result))
+        .catch(() => undefined);
+    }
     return result;
+  }
+
+  /** Resolves once every `eth_subscribe` sent so far is confirmed by the node. */
+  async subscriptionsConfirmed(): Promise<void> {
+    await Promise.all([...this.subscribing]);
   }
 }
 
@@ -159,6 +186,12 @@ export class EthersSdkService
   readonly v3PoolAddress: string;
   private readonly rpcHost: string;
 
+  /**
+   * Request/response reads (`eth_call`, `eth_blockNumber`, `eth_gasPrice`)
+   * go over HTTP when `httpRpcUrl` is set; subscriptions stay on the socket.
+   */
+  private http?: { provider: JsonRpcProvider; pair: Contract; pool: Contract };
+
   private socket: WebSocket;
   private pair: Contract;
   private pool: Contract;
@@ -191,7 +224,7 @@ export class EthersSdkService
    * @see https://docs.uniswap.org/contracts/v2/reference/smart-contracts/pair#token0
    */
   async getTokens(): Promise<PairTokens> {
-    const pair = this.connectedPair();
+    const { pair } = this.reader();
     const [token0, token1] = await Promise.all([
       pair.getFunction('token0').staticCall() as Promise<string>,
       pair.getFunction('token1').staticCall() as Promise<string>,
@@ -204,8 +237,8 @@ export class EthersSdkService
    * @see https://docs.uniswap.org/contracts/v2/reference/smart-contracts/pair#getreserves
    */
   async getReserves(blockTag?: number): Promise<PairReserves> {
-    const [reserve0, reserve1, blockTimestampLast] = (await this.connectedPair()
-      .getFunction('getReserves')
+    const [reserve0, reserve1, blockTimestampLast] = (await this.reader()
+      .pair.getFunction('getReserves')
       .staticCall({ blockTag })) as [bigint, bigint, bigint];
     return {
       reserve0,
@@ -216,8 +249,7 @@ export class EthersSdkService
 
   /** The latest block number. */
   async getBlockNumber(): Promise<number> {
-    this.checkServerStarted();
-    return this._rpcServer.getBlockNumber();
+    return this.reader().provider.getBlockNumber();
   }
 
   /**
@@ -225,8 +257,8 @@ export class EthersSdkService
    * priority tip). One request, unlike `getFeeData()`.
    */
   async getGasPrice(): Promise<bigint> {
-    this.checkServerStarted();
-    return BigInt((await this._rpcServer.send('eth_gasPrice', [])) as string);
+    const { provider } = this.reader();
+    return BigInt((await provider.send('eth_gasPrice', [])) as string);
   }
 
   /**
@@ -234,7 +266,7 @@ export class EthersSdkService
    * @see https://docs.uniswap.org/contracts/v3/reference/core/interfaces/pool/IUniswapV3PoolImmutables
    */
   async getV3PoolConfig(): Promise<V3PoolConfig> {
-    const pool = this.connectedPool();
+    const { pool } = this.reader();
     const call = (name: string) => pool.getFunction(name).staticCall();
     const [token0, token1, fee, tickSpacing] = (await Promise.all([
       call('token0'),
@@ -256,7 +288,7 @@ export class EthersSdkService
    * @see https://docs.uniswap.org/contracts/v3/reference/core/interfaces/pool/IUniswapV3PoolState#slot0
    */
   async getSlot0(blockTag?: number): Promise<V3PriceState> {
-    const pool = this.connectedPool();
+    const { pool } = this.reader();
     const [slot0, liquidity] = (await Promise.all([
       pool.getFunction('slot0').staticCall({ blockTag }),
       pool.getFunction('liquidity').staticCall({ blockTag }),
@@ -273,15 +305,15 @@ export class EthersSdkService
    * `(wordPos · 256 + i) · tickSpacing` is initialized.
    */
   async getTickBitmap(wordPos: number, blockTag?: number): Promise<bigint> {
-    return (await this.connectedPool()
-      .getFunction('tickBitmap')
+    return (await this.reader()
+      .pool.getFunction('tickBitmap')
       .staticCall(wordPos, { blockTag })) as bigint;
   }
 
   /** `liquidityNet` of a V3 tick: in-range liquidity added when crossing it upward. */
   async getTickLiquidityNet(tick: number, blockTag?: number): Promise<bigint> {
-    const info = (await this.connectedPool()
-      .getFunction('ticks')
+    const info = (await this.reader()
+      .pool.getFunction('ticks')
       .staticCall(tick, { blockTag })) as [bigint, bigint];
     return info[1];
   }
@@ -365,8 +397,12 @@ export class EthersSdkService
 
   async onModuleInit() {
     await this.opening;
+    if (this.options.httpRpcUrl) await this.openHttp(this.options.httpRpcUrl);
+    const reads = this.options.httpRpcUrl
+      ? `HTTP ${new URL(this.options.httpRpcUrl).host}`
+      : 'WebSocket';
     this.logger.log(
-      `Ethers SDK Status: ${this._rpcServerStatus} - RPC host: ${this.rpcHost} - Chain id: ${this.network?.chainId} - V2 pair: ${this.pairAddress} - V3 pool: ${this.v3PoolAddress}`,
+      `Ethers SDK Status: ${this._rpcServerStatus} - RPC host: ${this.rpcHost} - Reads: ${reads} - Chain id: ${this.network?.chainId} - V2 pair: ${this.pairAddress} - V3 pool: ${this.v3PoolAddress}`,
     );
   }
 
@@ -375,12 +411,60 @@ export class EthersSdkService
     clearTimeout(this.reconnectTimer);
     this.disconnected();
     this.registrations.clear();
+    this.http?.provider.destroy();
     await this._rpcServer.destroy();
     this.logger.log(`Closing Ethers SDK WebSocket provider: ${_signal}`);
   }
 
   private isConnected(): boolean {
     return this._rpcServerStatus === ServerStatus.Connected;
+  }
+
+  /**
+   * The provider and contracts for reads: HTTP when configured, else the
+   * socket's. Rejects at once while the socket is down either way, since
+   * the streams resubscribe after a reconnect.
+   */
+  private reader(): {
+    provider: JsonRpcProvider | WebSocketProvider;
+    pair: Contract;
+    pool: Contract;
+  } {
+    this.checkServerStarted();
+    return (
+      this.http ?? {
+        provider: this._rpcServer,
+        pair: this.pair,
+        pool: this.pool,
+      }
+    );
+  }
+
+  /**
+   * Builds the HTTP read provider on the socket's network: one request per
+   * call (`batchMaxCount: 1`, so one method's failure can't fail unrelated
+   * calls batched with it), a `HTTP_RPC_TIMEOUT_MS` timeout, and no chain-id
+   * polling (`staticNetwork`). Refuses a node on another chain.
+   */
+  private async openHttp(url: string): Promise<void> {
+    const request = new FetchRequest(url);
+    request.timeout = HTTP_RPC_TIMEOUT_MS;
+    const provider = new JsonRpcProvider(request, this.network, {
+      staticNetwork: this.network,
+      batchMaxCount: 1,
+    });
+    const chainId = BigInt((await provider.send('eth_chainId', [])) as string);
+    if (chainId !== this.network?.chainId) {
+      provider.destroy();
+      throw new Error(
+        `HTTP RPC ${new URL(url).host} is on chain ${chainId}, the WebSocket on ${this.network?.chainId}`,
+      );
+    }
+    this.http = {
+      provider,
+      pair: new Contract(this.pairAddress, UNISWAP_V2_PAIR_ABI, provider),
+      pool: new Contract(this.v3PoolAddress, UNISWAP_V3_POOL_ABI, provider),
+    };
   }
 
   private connectedPair(): Contract {
@@ -395,7 +479,8 @@ export class EthersSdkService
 
   /**
    * Registers `handler` for `event` on the pair or pool on behalf of
-   * `listener`; `unlisten(listener)` removes all of the listener's handlers.
+   * `listener`, and resolves once the node has confirmed the subscription;
+   * `unlisten(listener)` removes all of the listener's handlers.
    */
   private async listen(
     listener: object,
@@ -409,6 +494,10 @@ export class EthersSdkService
     registrations.push({ contract, event, handler });
     this.registrations.set(listener, registrations);
     await target.on(event, handler);
+    // Live on the node before the caller takes its snapshot.
+    await (
+      this._rpcServer as GuardedWebSocketProvider
+    ).subscriptionsConfirmed();
   }
 
   /** Removes `listener`'s handlers. A no-op while disconnected. */

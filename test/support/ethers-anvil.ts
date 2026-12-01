@@ -3,6 +3,7 @@ import {
   AnvilOptions,
 } from '@hellaweb3/foundryanvil-testcontainers-nodejs';
 import { readFileSync } from 'node:fs';
+import { StartedNetwork } from 'testcontainers';
 import { join } from 'node:path';
 import { USDC_WETH } from '../../src/ethers/ethers.service';
 
@@ -30,12 +31,25 @@ export const RECORDED_RESERVES = {
 } as const;
 export const RECORDED_PRICE = '1667.135151';
 
-/** Starts anvil with the mock pair's artifact dir; the test client signs as account 0. */
-export function startEthersAnvil() {
-  return new AnvilContainer(new AnvilOptions().logs.quiet(), ANVIL_IMAGE)
+/** Network alias of anvil on a shared Docker network (see `ethers-chaos.e2e-spec.ts`). */
+export const ANVIL_ALIAS = 'anvil';
+/** Anvil serves HTTP JSON-RPC and WebSocket on the same port. */
+export const ANVIL_PORT = 8545;
+
+/**
+ * Starts anvil with the mock contracts' artifact dir; the test client signs
+ * as account 0. Pass a `network` to also reach it as `ANVIL_ALIAS` from other
+ * containers (the fault-injecting proxies).
+ */
+export function startEthersAnvil(network?: StartedNetwork) {
+  const container = new AnvilContainer(
+    new AnvilOptions().logs.quiet(),
+    ANVIL_IMAGE,
+  )
     .withArtifactsDir(ARTIFACTS_DIR)
-    .withTestClient((client) => client.withAccount(0))
-    .start();
+    .withTestClient((client) => client.withAccount(0));
+  if (network) container.withNetwork(network).withNetworkAliases(ANVIL_ALIAS);
+  return container.start();
 }
 
 export type EthersAnvil = Awaited<ReturnType<typeof startEthersAnvil>>;
@@ -83,15 +97,27 @@ export async function setReserves(
   reserve0: bigint,
   reserve1: bigint,
 ) {
-  return anvil.confirm(
-    anvil.testClient.writeContract({
-      address: pair,
-      abi: anvil.contractAbi(MOCK_PAIR),
-      functionName: 'setReserves',
-      args: [reserve0, reserve1],
-      gas: SET_RESERVES_GAS,
-    }),
-  );
+  return anvil.confirm(sendSetReserves(anvil, pair, reserve0, reserve1));
+}
+
+/**
+ * Sends a `setReserves` transaction without waiting for its receipt. Anvil
+ * mines it on submission, so its `Sync` log is out when this resolves, with
+ * no receipt polling: for tests racing a deliberately slow read.
+ */
+export function sendSetReserves(
+  anvil: EthersAnvil,
+  pair: `0x${string}`,
+  reserve0: bigint,
+  reserve1: bigint,
+) {
+  return anvil.testClient.writeContract({
+    address: pair,
+    abi: anvil.contractAbi(MOCK_PAIR),
+    functionName: 'setReserves',
+    args: [reserve0, reserve1],
+    gas: SET_RESERVES_GAS,
+  });
 }
 
 /** `n` USDC / `m` WETH in raw units. */
@@ -223,14 +249,17 @@ export function useEthersAnvil(
   wsUrl: string,
   pair: string,
   v3Pool: string,
+  httpUrl?: string,
 ): () => void {
   process.env.ETHERS_WS_RPC_URL = wsUrl;
   process.env.ETHERS_PAIR_ADDRESS = pair;
   process.env.ETHERS_V3_POOL_ADDRESS = v3Pool;
+  if (httpUrl) process.env.ETHERS_HTTP_RPC_URL = httpUrl;
   return () => {
     delete process.env.ETHERS_WS_RPC_URL;
     delete process.env.ETHERS_PAIR_ADDRESS;
     delete process.env.ETHERS_V3_POOL_ADDRESS;
+    delete process.env.ETHERS_HTTP_RPC_URL;
   };
 }
 

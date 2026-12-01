@@ -271,6 +271,7 @@ Set in the environment, or in `.env.dev.local` / `.env` (both gitignored).
 | `COINBASE_API_KEY` / `COINBASE_API_SECRET` | unset | Optional CDP API key. Only authenticated Advanced Trade endpoints need it, and the current feeds don't use them |
 | `ETHERS_WS_RPC_URL` | `wss://ethereum-rpc.publicnode.com` | Ethereum mainnet WebSocket JSON-RPC URL (`ws://`/`wss://`). It may embed a provider key; only its host is logged. The e2e tests point it at anvil |
 | `ETHERS_PAIR_ADDRESS` | `0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc` | Uniswap V2 pair to watch. It must hold USDC (token0) and WETH (token1), or the app stops at startup |
+| `ETHERS_HTTP_RPC_URL` | (unset) | Optional HTTP JSON-RPC URL on the same chain. When set, reads (`eth_call`, `eth_blockNumber`, `eth_gasPrice`) go over HTTP: one request per call, a 10 s timeout, the chain id checked at boot. Subscriptions stay on the WebSocket. Only its host is logged. The chaos e2e tests point it at WireMock |
 | `ETHERS_V3_POOL_ADDRESS` | `0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640` | Uniswap V3 pool to watch (default: USDC/WETH 0.05%). It must hold USDC (token0) and WETH (token1), or the app stops at startup. Its fee tier and tick spacing are read from the pool |
 
 The endpoint paths contain `eth-usdc`/`eth-usd`, but they serve whichever
@@ -321,6 +322,32 @@ product is configured.
   - The compiled artifacts are committed. After changing a contract, run
     `./scripts/ethers/build-mock-pair.sh` (needs Foundry).
 
+  **Chaos tests** (`test/ethers-chaos.e2e-spec.ts`) put fault-injecting
+  proxies in front of anvil, all on one Docker network, following
+  [On-chain chaos engineering with WireMock and anvil](https://hellalabs.dev/on-chain-chaos-engineering-ethereum-wiremock-anvil/):
+
+  ```text
+                  ┌──HTTP reads──▶ WireMock /rpc ──proxy──┐
+    app (Nest) ───┤                                       ├──▶ anvil:8545
+                  └──WebSocket───▶ Toxiproxy :8666 ──tcp──┘
+  ```
+
+  WireMock proxies HTTP only, so the app's reads go through it
+  (`ETHERS_HTTP_RPC_URL`) and Toxiproxy carries the WebSocket. Every response
+  is real anvil data until a test injects a fault for one JSON-RPC method or
+  contract function (matched by its `eth_call` selector), or a toxic on the
+  live socket:
+
+  | Fault | Injected by | Expected behavior |
+  | --- | --- | --- |
+  | HTTP 503 on `eth_gasPrice` | WireMock `status: 503` | the update is pushed with the last known gas price; one attempt, no retry |
+  | Connection reset mid-response on the `getReserves` snapshot | WireMock `CONNECTION_RESET_BY_PEER`, `MALFORMED_RESPONSE_CHUNK` (once) | the stream retries with backoff and recovers |
+  | Empty response / truncated JSON on V3 tick reads after a `Mint` | WireMock `EMPTY_RESPONSE`, a cut-off JSON body | that update is skipped; the stream keeps going |
+  | 1.5 s latency on `eth_blockNumber` | WireMock `fixedDelayMilliseconds` on the proxied response | pushed `Sync`s aren't held up; the late snapshot can't roll the price back |
+  | 429 that clears after one retry on `getReserves` | WireMock scenario (`Started` → `recovered`) | ethers retries it; one snapshot, no stream-level retry |
+  | WebSocket cut mid-frame / reset while a `Sync` is in flight | Toxiproxy `limit_data`, `reset_peer` | the SDK reconnects; a fresh snapshot fills the gap |
+  | 1.5 s latency on the WebSocket | Toxiproxy `latency` | events arrive late, in order, with no reconnect |
+
   [`failure-state.md`](./failure-state.md) records the bugs the e2e suite found
   and how they were fixed.
 
@@ -357,7 +384,9 @@ test/
   coinbase-candles.e2e-spec.ts      candle feed e2e
   ethers.e2e-spec.ts                on-chain V2 spot price e2e (anvil)
   ethers-v3.e2e-spec.ts             on-chain V3 price, range and quotes e2e (anvil)
-  support/                          WireMock + stub helpers, anvil + mock pair helpers, TCP proxy, SSE frame reader
+  ethers-chaos.e2e-spec.ts          RPC fault injection: WireMock (HTTP) + Toxiproxy (WebSocket) in front of anvil
+  support/                          WireMock + stub helpers, anvil + mock pair helpers, TCP proxy, SSE frame reader,
+                                    rpc-faults.ts (WireMock JSON-RPC faults), ws-faults.ts (Toxiproxy toxics)
   contracts/                        MockUniswapV2Pair.sol, MockUniswapV3Pool.sol
   artifacts/                        their compiled ABI + bytecode
   __mocks__/wiremock/               recorded Coinbase responses

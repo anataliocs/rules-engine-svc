@@ -18,4 +18,12 @@ export interface EthersSdkConfig {
    * or the mock pool deployed to anvil in e2e tests.
    */
   v3PoolAddress: string;
+  /*
+   * Optional HTTP JSON-RPC URL of a node on the same chain. When set, reads
+   * (`eth_call`, `eth_blockNumber`, `eth_gasPrice`) use it, with a timeout and
+   * one request per call; subscriptions stay on `wsRpcUrl`. May embed a
+   * provider API key, so only its host is logged. The fault-injection e2e
+   * tests point it at WireMock proxying to anvil.
+   */
+  httpRpcUrl?: string;
 }
