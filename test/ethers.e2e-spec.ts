@@ -21,6 +21,7 @@ import {
 import {
   deployMockPair,
   deployMockV3Pool,
+  deployMockV4,
   EthersAnvil,
   RECORDED_PRICE,
   RECORDED_RESERVES,
@@ -71,7 +72,11 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
     proxy = await TcpProxy.start(anvil.wsUrl);
     restoreEnv.push(
       useCoinbaseWiremock(wiremock),
-      useEthersAnvil(proxy.wsUrl, pair, await deployMockV3Pool(anvil)),
+      useEthersAnvil(proxy.wsUrl, {
+        pair,
+        v3Pool: await deployMockV3Pool(anvil),
+        v4: await deployMockV4(anvil),
+      }),
     );
   }, 120_000);
 

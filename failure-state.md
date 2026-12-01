@@ -1,8 +1,8 @@
 # Failure state: bugs found by the e2e suite
 
-The bugs the e2e suite (`test/ethers.e2e-spec.ts`) found while the on-chain
-ETH/USDC spot price feed was built (ethers v6 `WebSocketProvider`, Uniswap V2
-`Sync` events), and how each was fixed. The unit tests (fake SDK, fake timers)
+The bugs the e2e suite found while the on-chain ETH/USDC feeds were built
+(ethers v6 `WebSocketProvider`; Uniswap V2 `Sync`, then the chaos suite and
+Uniswap V4 `PoolManager` events), and how each was fixed. The unit tests (fake SDK, fake timers)
 passed through all of them. Each needed a real WebSocket, a real node (anvil)
 and real Nest lifecycle hooks to show up.
 
@@ -17,6 +17,7 @@ only pinned down by running the spec in a loop.
 | 3 | Jest doesn't exit after the run | Test bug (a socket leaked on a failed boot) | Fixed in `test/ethers.e2e-spec.ts` |
 | 4 | Under 1.5 s of HTTP latency, the first `Sync` after subscribing is missed by the subscription | App bug (subscription not yet live on the node; found by `test/ethers-chaos.e2e-spec.ts`) | Fixed in `src/etherssdk/ethers.sdk.service.ts` |
 | 5 | Chaos tests pass or fail depending on timing | Test bugs (stale journal entries; receipt polling inside a timed race) | Fixed in `test/ethers-chaos.e2e-spec.ts` |
+| 6 | The app freezes on the first V4 `Swap`: no test timeout fires, Jest never exits | App bug (V4 logs not decoded through a topic filter; `NaN` tick looped forever; found by `test/ethers-v4.e2e-spec.ts`) | Fixed in `src/etherssdk/ethers.sdk.service.ts` and `src/ethers/uniswap-v3-math.ts` |
 
 ---
 
@@ -202,6 +203,35 @@ Tests that must know the subscription is live wait for the first snapshot
   receipt polling (`anvil.confirm`). Fix: `sendSetReserves` (anvil mines on
   submission, no polling), and assert on the journal (no `getReserves` yet)
   instead of the wall clock.
+
+## 6. A V4 `Swap` froze the event loop
+
+Found by `test/ethers-v4.e2e-spec.ts`.
+
+**Symptom.** Every test that mined a V4 `Swap` hung: no event, no Jest test
+timeout, no `afterEach`, and the process never exited (killed after 10
+minutes). Tests that only read `StateView` passed. One `ModifyLiquidity`
+test failed intermittently. A Node diagnostic report taken on `SIGUSR2` had
+an empty JavaScript stack, because the signal is only handled when the event
+loop turns. Tracing to a file showed the `Swap` handler ran with
+`args.length === 1` and `tick` `NaN`, then nothing more.
+
+**Root cause.** The SDK subscribes to `PoolManager` events through a topic
+filter (`poolManager.filters.Swap(poolId)`), so the node only sends this
+pool's logs. Subscribed that way, ethers v6 hands the handler only the
+payload with the raw log, not decoded args as with `contract.on('Swap')`.
+The handler read `args[6]` as the tick: `Number(undefined)`, `NaN`.
+`nextInitializedTickWithinOneWord` then never reached a word edge, and
+`activeTickRange`'s scan looped forever, synchronously, so no timer could
+fire. The same bug made `liquidityDelta` `undefined`, so fee collections
+(`liquidityDelta` 0) weren't skipped. The unit tests use a fake SDK that
+passes decoded values, so they couldn't see it.
+
+**Fix.** `listenV4` decodes each log with the `PoolManager` ABI
+(`interface.parseLog`) and drops, with a warning, any that isn't the
+expected event. `nextInitializedTickWithinOneWord` throws on a tick that
+isn't an integer, so a bad input fails that one update (which is skipped)
+instead of freezing the app; a unit test covers it.
 
 ---
 

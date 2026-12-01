@@ -211,6 +211,9 @@ export function nextInitializedTickWithinOneWord(
   tickSpacing: number,
   lte: boolean,
 ): { next: number; initialized: boolean } {
+  // A NaN or fractional tick would never reach a word edge: fail instead of looping.
+  if (!Number.isInteger(tick))
+    throw new Error(`Tick ${tick} is not an integer`);
   const compressed = compress(tick, tickSpacing) + (lte ? 0 : 1);
   const { wordPos, bitPos } = bitmapPosition(compressed);
   const word = ticks.words.get(wordPos);

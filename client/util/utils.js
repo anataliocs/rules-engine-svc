@@ -41,3 +41,16 @@ export function createLinkEthersV3SpotPrice(v3) {
     : 'Open the slot0 block on Etherscan';
   return link;
 }
+
+export function createLinkEthersV4SpotPrice(v4) {
+  const link = document.createElement('a');
+  link.href = v4.transactionHash
+    ? `https://etherscan.io/tx/${v4.transactionHash}`
+    : `https://etherscan.io/block/${v4.blockNumber}`;
+  link.text = `V4 ${v4.baseToken}/${v4.quoteToken} @ ${v4.price} (tick ${v4.tick}, ${v4.source}, block ${v4.blockNumber}) - View on Etherscan`;
+  link.target = '_blank';
+  link.title = v4.transactionHash
+    ? `Open the ${v4.source} transaction on Etherscan`
+    : 'Open the StateView block on Etherscan';
+  return link;
+}

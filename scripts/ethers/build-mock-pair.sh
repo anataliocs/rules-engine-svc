@@ -4,6 +4,8 @@
 # and writes the ABI + bytecode the e2e tests deploy to test/artifacts:
 #   MockUniswapV2Pair.sol -> test/artifacts/MockUniswapV2Pair.json
 #   MockUniswapV3Pool.sol -> test/artifacts/MockUniswapV3Pool.json
+#   MockUniswapV4PoolManager.sol -> test/artifacts/MockUniswapV4PoolManager.json
+#   MockUniswapV4StateView.sol -> test/artifacts/MockUniswapV4StateView.json
 # Only needed after changing a contract; the artifacts are committed.
 
 set -e
@@ -17,7 +19,7 @@ FOUNDRY_LINT_LINT_ON_BUILD=false forge build --root "$root" --contracts test/con
   --cache-path "$out/cache" --no-metadata --skip test script >/dev/null
 
 mkdir -p "$root/test/artifacts"
-for name in MockUniswapV2Pair MockUniswapV3Pool; do
+for name in MockUniswapV2Pair MockUniswapV3Pool MockUniswapV4PoolManager MockUniswapV4StateView; do
   node -e '
 const a = require(process.argv[1]);
 const slim = { abi: a.abi, bytecode: { object: a.bytecode.object } };

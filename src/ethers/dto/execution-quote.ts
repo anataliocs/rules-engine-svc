@@ -34,6 +34,11 @@ export class ExecutionQuote {
   spotDelta: string;
   /** LP fee paid, in the quote token */
   lpFee: string;
+  /**
+   * Uniswap V4 only: the protocol's part of the swap fee, in the quote
+   * token, on top of `lpFee` (`"0.000000"` while the protocol fee is off)
+   */
+  protocolFee?: string;
   /** Price impact alone: the net-of-fee input vs spot, in bps (positive = worse than mid) */
   priceImpactBps: string;
   /** `executionPrice` vs spot, in bps: LP fee plus price impact (positive = worse than mid) */
@@ -47,7 +52,7 @@ export class ExecutionQuote {
    * a sell (output minus gas), in the quote token
    */
   allInAmount: string;
-  /** Uniswap V3 only: initialized ticks the swap crosses */
+  /** Uniswap V3 and V4 only: initialized ticks the swap crosses */
   ticksCrossed?: number;
 }
 

@@ -21,6 +21,7 @@ import {
 import {
   deployMockPair,
   deployMockV3Pool,
+  deployMockV4,
   EthersAnvil,
   RECORDED_PRICE,
   RECORDED_V3,
@@ -32,6 +33,7 @@ import {
   v3Mint,
   v3Swap,
   weth,
+  MockV4,
 } from './support/ethers-anvil';
 import {
   addStubs,
@@ -103,6 +105,7 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
   let anvil: EthersAnvil;
   let wiremock: StartedWiremockContainer;
   let ws: AnvilWsProxy;
+  let v4: MockV4;
   const restoreEnv: (() => void)[] = [];
 
   beforeAll(async () => {
@@ -117,6 +120,8 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
       ),
       startAnvilWsProxy(network),
     ]);
+    // Booting needs a V4 pool too; no test here touches it, so one will do.
+    v4 = await deployMockV4(anvil);
     restoreEnv.push(useCoinbaseWiremock(wiremock));
   }, 180_000);
 
@@ -154,7 +159,11 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
   beforeEach(async () => {
     [pair, pool] = [await deployMockPair(anvil), await deployMockV3Pool(anvil)];
     restoreEnv.push(
-      useEthersAnvil(ws.wsUrl, pair, pool, wiremock.getUrl(RPC_PATH)),
+      useEthersAnvil(
+        ws.wsUrl,
+        { pair, v3Pool: pool, v4 },
+        wiremock.getUrl(RPC_PATH),
+      ),
     );
     const moduleFixture = await Test.createTestingModule({
       imports: [AppModule],

@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <script type="module" src="js/sseEthUsdcV4SpotPrice.js"></script>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.colors.min.css">
+  <title>Uniswap V4 DEX · On-chain (ethers.js v6 SDK): ETH/USDC Spot Price and Execution Quotes</title>
+  <style>
+    #price { font-size: 2.25rem; font-weight: 700; font-variant-numeric: tabular-nums; margin: 0; }
+    #price[data-direction="up"] { color: var(--pico-color-jade-450); }
+    #price[data-direction="down"] { color: var(--pico-color-red-450); }
+    #messages { overflow-wrap: anywhere; }
+    code { overflow-wrap: anywhere; }
+    dl.state { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: 0 0 1rem; }
+    dl.state dt { color: var(--pico-muted-color); }
+    dl.state dd { margin: 0; font-variant-numeric: tabular-nums; }
+    .range { margin: .25rem 0 1.25rem; }
+    .range-track { position: relative; height: .6rem; border-radius: .3rem; background: var(--pico-muted-border-color); }
+    .range-marker { position: absolute; top: -.35rem; width: 3px; height: 1.3rem; border-radius: 2px;
+      background: var(--pico-color-pink-350); transform: translateX(-50%); transition: left .3s ease; }
+    .range-labels { display: flex; justify-content: space-between; font-size: .8rem; font-variant-numeric: tabular-nums;
+      color: var(--pico-muted-color); margin-top: .35rem; gap: .5rem; }
+    .range-labels .mid { color: var(--pico-color-pink-350); }
+    #quotes td, #quotes th { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+    #quotes td:nth-child(-n+2), #quotes th:nth-child(-n+2) { text-align: left; }
+    #quotes tr.first-of-size td { border-top: 2px solid var(--pico-muted-border-color); }
+    #quotes .buy { color: var(--pico-color-jade-450); }
+    #quotes .sell { color: var(--pico-color-red-450); }
+  </style>
+</head>
+<body class="pico-background-pink-850">
+<hgroup>
+  <header class="container-fluid pico-background-pink-550">
+    <nav>
+      <ul>
+        <li>Uniswap V4 (DEX) · Ethereum mainnet · ethers.js v6 SDK over WebSocket RPC</li>
+      </ul>
+      <ul>
+        <li><a href="http://127.0.0.1:3000/ethers/sse/uniswap-v4/eth-usdc-price/" target="_blank">Event Source:
+          http://127.0.0.1:3000/ethers/sse/uniswap-v4/eth-usdc-price/</a></li>
+      </ul>
+    </nav>
+    <hr />
+  </header>
+</hgroup>
+<main class="container">
+  <h4>Uniswap V4 DEX · On-chain (ethers.js v6 SDK): ETH/USDC Spot Price and Execution Quotes</h4>
+  <p>On-chain price from the Uniswap V4 ETH/USDC pool (native ETH, no hooks), a decentralized exchange (DEX) on Ethereum
+    mainnet. Every V4 pool lives in the singleton <code>PoolManager</code>, identified by its <code>PoolId</code>
+    (<code>keccak256(abi.encode(poolKey))</code>). The price is hydrated from the <code>StateView</code> lens
+    (<code>getSlot0</code>, <code>getLiquidity</code>), then pushed on every <code>PoolManager</code> <code>Swap</code>
+    event filtered by that <code>PoolId</code> (and re-read after <code>ModifyLiquidity</code> /
+    <code>ProtocolFeeUpdated</code>) by the <code>ethers</code> v6 SDK's <code>WebSocketProvider</code>. Execution quotes
+    simulate the swap tick by tick in memory, like <code>Pool.swap</code>, protocol fee included. Streamed by Nest.js
+    Server Sent Events (RxJS) to an EventSource client.</p>
+
+  <div class="grid">
+    <div>
+      <article>
+        <strong>Emitted Events - Uniswap V4 DEX On-chain Pool State Changes</strong>
+        <p>
+          <ins id="connection-status"></ins>
+        </p>
+        <progress id="progress-bar"></progress>
+        <article id="messages"></article>
+      </article>
+      <button id="close-connection-button">Close Stream</button>
+    </div>
+    <div>
+      <article>
+        <strong>ETH / USDC · Uniswap V4 DEX spot (exact mid-market)</strong>
+        <p id="price">—</p>
+        <small><span id="source"></span> · Block <span id="block">—</span> · Updated <span id="updated">—</span></small>
+        <p><small>PoolId <code id="pool-id"></code></small></p>
+        <dl class="state">
+          <dt><code>PoolManager</code></dt><dd><code id="pool-manager"></code></dd>
+          <dt><code>StateView</code></dt><dd><code id="state-view"></code></dd>
+          <dt><code>PoolKey</code></dt><dd><code id="pool-key"></code></dd>
+          <dt>LP fee</dt><dd id="lp-fee-pips">—</dd>
+          <dt>Protocol fee (buy / sell)</dt><dd id="protocol-fee">—</dd>
+          <dt>Swap fee (buy / sell)</dt><dd id="swap-fee">—</dd>
+        </dl>
+      </article>
+      <article>
+        <strong>Liquidity range</strong>
+        <dl class="state">
+          <dt><code>sqrtPriceX96</code></dt><dd><code id="sqrt-price">—</code></dd>
+          <dt>Tick</dt><dd id="tick">—</dd>
+          <dt>In-range liquidity <code>L</code></dt><dd id="liquidity">—</dd>
+        </dl>
+        <small>Active liquidity range: between the nearest initialized ticks
+          (<span id="liq-ticks">—</span>), where <code>L</code> is constant.</small>
+        <div class="range" aria-label="Mid price within the active liquidity range">
+          <div class="range-track"><div class="range-marker" id="liq-marker"></div></div>
+          <div class="range-labels"><span id="liq-low">—</span><span class="mid" id="liq-mid">—</span><span id="liq-high">—</span></div>
+        </div>
+        <small>Tick-spacing bucket (<span id="bucket-ticks">—</span>): the smallest range a position can cover.</small>
+        <div class="range" aria-label="Mid price within the tick-spacing bucket">
+          <div class="range-track"><div class="range-marker" id="bucket-marker"></div></div>
+          <div class="range-labels"><span id="bucket-low">—</span><span class="mid" id="bucket-mid">—</span><span id="bucket-high">—</span></div>
+        </div>
+      </article>
+    </div>
+  </div>
+
+  <article>
+    <strong>Uniswap V4 DEX execution price by ticket size</strong>
+    <p><small>
+      <code>P<sub>exec</sub> = Δy / Δx</code> for a concrete trade size. It differs from spot for three reasons: the
+      swap fee taken from the input (<span id="lp-fee">0.05%</span> LP fee plus the protocol fee, when on), price impact from moving along the curve (crossing ticks
+      if needed), and gas: <span id="gas-price">—</span> gwei × <span id="gas-units">—</span> ≈
+      <span id="gas-cost">—</span> USDC per swap.
+    </small></p>
+    <div class="overflow-auto">
+      <table id="quotes" class="striped">
+        <thead>
+          <tr>
+            <th scope="col">Size</th>
+            <th scope="col">Side</th>
+            <th scope="col">You pay → receive</th>
+            <th scope="col">Exec price</th>
+            <th scope="col">Δ spot</th>
+            <th scope="col">LP fee</th>
+            <th scope="col">Protocol fee</th>
+            <th scope="col">Impact</th>
+            <th scope="col">Fee + impact</th>
+            <th scope="col">All-in price</th>
+            <th scope="col">All-in</th>
+            <th scope="col">Wallet</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <small>Δ spot: exec price − spot, in USDC per ETH. Impact and fee + impact: vs spot, in bps (positive = worse than mid).
+      All-in: the effective price, and its bps vs spot, after paying gas. Wallet: what a buy costs in total, or what a
+      sell nets, in USDC, gas included.</small>
+  </article>
+</main>
+<footer class="container-fluid">
+  <hr />
+  <article>Server Sent Events Demo</article>
+</footer>
+</body>
+</html>

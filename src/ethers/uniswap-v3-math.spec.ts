@@ -140,6 +140,17 @@ describe('tick bitmap', () => {
     expect(next(55, false)).toEqual({ next: 2550, initialized: false });
   });
 
+  it('rejects a tick that is not an integer instead of looping on it', () => {
+    const ticks: TickData = {
+      words: new Map([[0, 0n]]),
+      liquidityNet: new Map(),
+    };
+    expect(() =>
+      nextInitializedTickWithinOneWord(ticks, NaN, 10, false),
+    ).toThrow('Tick NaN is not an integer');
+    expect(() => activeTickRange(ticks, NaN, 10)).toThrow('not an integer');
+  });
+
   it('asks for a word that is not loaded', () => {
     const ticks: TickData = { words: new Map(), liquidityNet: new Map() };
     expect(() => nextInitializedTickWithinOneWord(ticks, 0, 10, true)).toThrow(

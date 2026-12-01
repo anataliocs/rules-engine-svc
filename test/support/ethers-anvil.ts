@@ -5,7 +5,11 @@ import {
 import { readFileSync } from 'node:fs';
 import { StartedNetwork } from 'testcontainers';
 import { join } from 'node:path';
-import { USDC_WETH } from '../../src/ethers/ethers.service';
+import {
+  UNISWAP_V4_ETH_USDC_POOL_KEY,
+  USDC_WETH,
+} from '../../src/ethers/ethers.service';
+import { PoolKey, poolIdOf } from '../../src/ethers/uniswap-v4-math';
 
 /**
  * Anvil (a local Ethereum node) stands in for the WebSocket RPC node:
@@ -239,33 +243,225 @@ export function v3Mint(
   return writeV3(anvil, pool, 'mint', [tickLower, tickUpper, amount]);
 }
 
+const MOCK_V4_POOL_MANAGER = 'MockUniswapV4PoolManager.json';
+const MOCK_V4_STATE_VIEW = 'MockUniswapV4StateView.json';
+
 /**
- * Point the app's ethers SDK at `wsUrl` (anvil, or a proxy in front of it),
- * `pair` and `v3Pool`. Call it before booting `AppModule`, because the SDK
- * connects and the service reads the contracts' tokens in `onModuleInit`.
+ * Recorded mainnet ETH/USDC 0.05% V4 pool (block 26533109), from the same
+ * fixture as the unit tests: its `StateView` state (protocol fee on: 125
+ * pips each way) and the initialized ticks near the price. V4Quoter at that
+ * block gives `RECORDED_V4_BUY_10_USDC_OUT` ETH for 10 USDC.
+ */
+const V4_FIXTURE = JSON.parse(
+  readFileSync(
+    join(
+      __dirname,
+      '..',
+      '..',
+      'src',
+      'ethers',
+      '__fixtures__',
+      'uniswap-v4-eth-usdc-pool.json',
+    ),
+    'utf8',
+  ),
+) as {
+  state: {
+    sqrtPriceX96: string;
+    tick: number;
+    liquidity: string;
+    protocolFee: number;
+    lpFee: number;
+  };
+  liquidityNet: Record<string, string>;
+};
+export const RECORDED_V4 = {
+  sqrtPriceX96: BigInt(V4_FIXTURE.state.sqrtPriceX96),
+  tick: V4_FIXTURE.state.tick,
+  liquidity: BigInt(V4_FIXTURE.state.liquidity),
+  protocolFee: V4_FIXTURE.state.protocolFee,
+  lpFee: V4_FIXTURE.state.lpFee,
+} as const;
+export const RECORDED_V4_BUY_10_USDC_OUT = '0.005892130044895591';
+
+/** A mock V4 `PoolManager` and the `StateView` over it, plus a pool in it. */
+export interface MockV4 {
+  poolManager: `0x${string}`;
+  stateView: `0x${string}`;
+  /** The app's default pool (mainnet ETH/USDC 0.05%, no hooks), at the recorded state */
+  poolId: `0x${string}`;
+}
+
+/**
+ * Deploys a `MockUniswapV4PoolManager` and a `MockUniswapV4StateView` over
+ * it, and initializes `key`'s pool (default: the app's default
+ * `PoolKey`, so its default `PoolId`) at the recorded state and ticks.
+ */
+export async function deployMockV4(
+  anvil: EthersAnvil,
+  key: PoolKey = UNISWAP_V4_ETH_USDC_POOL_KEY,
+): Promise<MockV4> {
+  const [deployer] = await anvil.addresses();
+  const deploy = async (artifact: string, args: unknown[]) => {
+    const { contractAddress } = await anvil.deployContract(
+      anvil.contractAbi(artifact),
+      anvil.contractBytecode(artifact),
+      deployer,
+      args,
+    );
+    if (!contractAddress) throw new Error(`${artifact} not deployed`);
+    return contractAddress;
+  };
+  const poolManager = await deploy(MOCK_V4_POOL_MANAGER, []);
+  const stateView = await deploy(MOCK_V4_STATE_VIEW, [poolManager]);
+  const v4: MockV4 = {
+    poolManager,
+    stateView,
+    poolId: poolIdOf(key) as `0x${string}`,
+  };
+  await initializeV4Pool(anvil, v4, key.tickSpacing);
+  return v4;
+}
+
+/** Creates pool `v4.poolId` in the mock `PoolManager` at the recorded state and ticks. */
+export async function initializeV4Pool(
+  anvil: EthersAnvil,
+  v4: MockV4,
+  tickSpacing = UNISWAP_V4_ETH_USDC_POOL_KEY.tickSpacing,
+) {
+  const { sqrtPriceX96, tick, liquidity, protocolFee, lpFee } = RECORDED_V4;
+  await writeV4(anvil, v4, 'initialize', [
+    tickSpacing,
+    sqrtPriceX96,
+    tick,
+    liquidity,
+    protocolFee,
+    lpFee,
+  ]);
+  const entries = Object.entries(V4_FIXTURE.liquidityNet);
+  await writeV4(
+    anvil,
+    v4,
+    'setTicks',
+    [entries.map(([t]) => Number(t)), entries.map(([, net]) => BigInt(net))],
+    V4_SETUP_GAS,
+  );
+}
+
+/** `setTicks` writes ~2 storage slots per tick (~290 ticks recorded). */
+const V4_SETUP_GAS = 25_000_000n;
+
+/** Mines a call to the mock `PoolManager` for pool `v4.poolId` (or `poolId`). */
+function writeV4(
+  anvil: EthersAnvil,
+  v4: MockV4,
+  functionName:
+    'initialize' | 'setTicks' | 'swap' | 'modifyLiquidity' | 'setProtocolFee',
+  args: unknown[],
+  gas = V3_TX_GAS,
+  poolId: `0x${string}` = v4.poolId,
+) {
+  return anvil.confirm(
+    anvil.testClient.writeContract({
+      address: v4.poolManager,
+      abi: anvil.contractAbi(MOCK_V4_POOL_MANAGER),
+      functionName,
+      args: [poolId, ...args],
+      gas,
+    }),
+  );
+}
+
+/**
+ * Mines a V4 `swap` on pool `poolId` (default: the app's) to the given
+ * state, which emits the `PoolManager`'s `Swap` with that `PoolId` topic.
+ */
+export function v4Swap(
+  anvil: EthersAnvil,
+  v4: MockV4,
+  state: { sqrtPriceX96: bigint; tick: number; liquidity: bigint },
+  poolId: `0x${string}` = v4.poolId,
+) {
+  return writeV4(
+    anvil,
+    v4,
+    'swap',
+    [state.sqrtPriceX96, state.tick, state.liquidity, 625],
+    V3_TX_GAS,
+    poolId,
+  );
+}
+
+/** Mines a V4 `modifyLiquidity` of `delta` over [tickLower, tickUpper), which emits `ModifyLiquidity`. */
+export function v4ModifyLiquidity(
+  anvil: EthersAnvil,
+  v4: MockV4,
+  tickLower: number,
+  tickUpper: number,
+  delta: bigint,
+) {
+  return writeV4(anvil, v4, 'modifyLiquidity', [tickLower, tickUpper, delta]);
+}
+
+/** Mines a V4 `setProtocolFee`, which emits `ProtocolFeeUpdated`. */
+export function v4SetProtocolFee(
+  anvil: EthersAnvil,
+  v4: MockV4,
+  protocolFee: number,
+) {
+  return writeV4(anvil, v4, 'setProtocolFee', [protocolFee]);
+}
+
+/** Every mock contract the app reads, as deployed by `deployMockContracts`. */
+export interface MockContracts {
+  pair: `0x${string}`;
+  v3Pool: `0x${string}`;
+  v4: MockV4;
+}
+
+/** Deploys the V2 pair, V3 pool and V4 PoolManager + StateView mocks at the recorded states. */
+export async function deployMockContracts(
+  anvil: EthersAnvil,
+): Promise<MockContracts> {
+  return {
+    pair: await deployMockPair(anvil),
+    v3Pool: await deployMockV3Pool(anvil),
+    v4: await deployMockV4(anvil),
+  };
+}
+
+/**
+ * Point the app's ethers SDK at `wsUrl` (anvil, or a proxy in front of it)
+ * and the mock contracts. Call it before booting `AppModule`, because the
+ * SDK connects and the service reads the contracts in `onModuleInit`.
  * Returns a function that restores the env.
  */
 export function useEthersAnvil(
   wsUrl: string,
-  pair: string,
-  v3Pool: string,
+  contracts: Pick<MockContracts, 'pair' | 'v3Pool'> & {
+    v4: Pick<MockV4, 'poolManager' | 'stateView'>;
+  },
   httpUrl?: string,
 ): () => void {
-  process.env.ETHERS_WS_RPC_URL = wsUrl;
-  process.env.ETHERS_PAIR_ADDRESS = pair;
-  process.env.ETHERS_V3_POOL_ADDRESS = v3Pool;
-  if (httpUrl) process.env.ETHERS_HTTP_RPC_URL = httpUrl;
+  const env: Record<string, string | undefined> = {
+    ETHERS_WS_RPC_URL: wsUrl,
+    ETHERS_PAIR_ADDRESS: contracts.pair,
+    ETHERS_V3_POOL_ADDRESS: contracts.v3Pool,
+    ETHERS_V4_POOL_MANAGER_ADDRESS: contracts.v4.poolManager,
+    ETHERS_V4_STATE_VIEW_ADDRESS: contracts.v4.stateView,
+    ETHERS_HTTP_RPC_URL: httpUrl,
+  };
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined) process.env[name] = value;
+  }
   return () => {
-    delete process.env.ETHERS_WS_RPC_URL;
-    delete process.env.ETHERS_PAIR_ADDRESS;
-    delete process.env.ETHERS_V3_POOL_ADDRESS;
-    delete process.env.ETHERS_HTTP_RPC_URL;
+    for (const name of Object.keys(env)) delete process.env[name];
   };
 }
 
 /**
  * For specs that boot `AppModule` without testing the ethers feeds: starts
- * anvil, deploys the mock pair and pool and points the app at them, so the
+ * anvil, deploys the mock contracts and points the app at them, so the
  * ethers SDK stays off the network. Call `stop()` in `afterAll`.
  */
 export async function startEthersUpstream(): Promise<{
@@ -274,8 +470,7 @@ export async function startEthersUpstream(): Promise<{
   const anvil = await startEthersAnvil();
   const restoreEnv = useEthersAnvil(
     anvil.wsUrl,
-    await deployMockPair(anvil),
-    await deployMockV3Pool(anvil),
+    await deployMockContracts(anvil),
   );
   return {
     stop: async () => {

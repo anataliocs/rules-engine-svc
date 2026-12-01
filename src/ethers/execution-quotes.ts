@@ -44,9 +44,11 @@ export interface Mid {
 export interface SwapResult {
   amountIn: bigint;
   amountOut: bigint;
-  /** LP fee charged, in the input token */
+  /** The whole swap fee charged, in the input token */
   feeAmount: bigint;
-  /** V3 only: initialized ticks the swap crossed */
+  /** V4 only: the protocol's part of `feeAmount` (the rest is the LP fee) */
+  protocolFeeAmount?: bigint;
+  /** V3 and V4 only: initialized ticks the swap crossed */
   ticksCrossed?: number;
 }
 
@@ -190,6 +192,10 @@ export function buildQuote(
   const netIn = amountIn - feeAmount;
   const allIn = buy ? quoteAmt + gasCostQuoteRaw : quoteAmt - gasCostQuoteRaw;
   const scale = (t: Token) => 10n ** BigInt(t.decimals);
+  // A sell pays its fees in the base token: shown at mid in the quote token.
+  const inQuote = (fee: bigint) =>
+    formatUnits(buy ? fee : (fee * mid.quote) / mid.base, quote);
+  const protocolFee = swap.protocolFeeAmount;
 
   return {
     side,
@@ -204,11 +210,8 @@ export function buildQuote(
       baseAmt * mid.base * scale(quote),
       QUOTE_DECIMALS,
     ),
-    // A sell pays its fee in the base token: shown at mid in the quote token.
-    lpFee: formatUnits(
-      buy ? feeAmount : (feeAmount * mid.quote) / mid.base,
-      quote,
-    ),
+    lpFee: inQuote(feeAmount - (protocolFee ?? 0n)),
+    ...(protocolFee === undefined ? {} : { protocolFee: inQuote(protocolFee) }),
     priceImpactBps: buy ? bps(netIn, amountOut) : bps(amountOut, netIn),
     slippageBps: bps(quoteAmt, baseAmt),
     allInPrice: formatPrice(allIn, quote, baseAmt, base),

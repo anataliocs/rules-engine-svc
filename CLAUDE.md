@@ -3,10 +3,12 @@
 NestJS 11 service that wraps third-party SDKs/APIs and streams their data to
 clients as reactive, non-blocking RxJS streams over Server-Sent Events (SSE).
 Current feeds: Coinbase ETH-USDC price (Advanced Trade API), ETH-USD OHLCV
-candles (Exchange API), and two on-chain ETH/USDC feeds over one WebSocket RPC
-(ethers v6): the Uniswap V2 pair's `Sync` events, and the Uniswap V3 pool's
+candles (Exchange API), and three on-chain ETH/USDC feeds over one WebSocket RPC
+(ethers v6): the Uniswap V2 pair's `Sync` events, the Uniswap V3 pool's
 `Swap`/`Mint`/`Burn` events (exact mid from `sqrtPriceX96`, liquidity range,
-tick-by-tick execution quotes). Both carry execution quotes per ticket size.
+tick-by-tick execution quotes), and the Uniswap V4 singleton `PoolManager`'s
+`Swap`/`ModifyLiquidity`/`ProtocolFeeUpdated` events filtered by `PoolId`,
+hydrated via `StateView`. All carry execution quotes per ticket size.
 
 ## Commands
 
@@ -22,6 +24,7 @@ pnpm test:e2e       # e2e (test/*.e2e-spec.ts) – Docker must be running
 ./scripts/coinbase/sse-candles-curl.sh  # watch the ETH-USD candle stream
 ./scripts/ethers/sse-curl.sh            # watch the on-chain ETH/USDC spot price stream
 ./scripts/ethers/sse-uniswap-v3-curl.sh # watch the Uniswap V3 price, range and quotes stream
+./scripts/ethers/sse-uniswap-v4-curl.sh # watch the Uniswap V4 price, fees, range and quotes stream
 ./scripts/ethers/build-mock-pair.sh     # recompile test/contracts → test/artifacts (needs forge)
 ```
 
@@ -71,7 +74,8 @@ One SDK module per upstream client/host. Coinbase has two: `coinbasesdk/`
 (Advanced Trade, `CBAdvancedTradeClient`) and `coinbaseexchangesdk/` (Exchange,
 `CBExchangeClient`). Both feed one domain service, controller and module.
 `etherssdk/` + `ethers/` are the on-chain feeds: one WebSocket RPC node, one
-`EthersSdkService` with a `Contract` per venue (V2 pair, V3 pool), one domain
+`EthersSdkService` with a `Contract` per venue (V2 pair, V3 pool; V4: the
+`PoolManager` for events and the `StateView` lens for reads), one domain
 service and controller with an endpoint per venue.
 
 Naming: kebab/dot-case for Nest files (`coinbase.sse.controller.ts`), camelCase
@@ -146,6 +150,15 @@ from mainnet). Pure functions throw `MissingTickData` for unloaded state; the
 service loads it (pinned to the update's block) and retries, up to
 `MAX_TICK_LOADS`. A `Mint`/`Burn` invalidates the tick cache.
 
+**Uniswap V4** (`src/ethers/uniswap-v4-math.ts`): `PoolId`, hook flags, the
+fee formula (`protocolFee + lpFee − protocolFee·lpFee/10⁶`, protocol fee per
+direction), and V4's `computeSwapStep` and swap loop, reusing V3's tick and
+price primitives. It must match V4Quoter to the wei
+(`uniswap-v4-math.spec.ts`, fixture `uniswap-v4-eth-usdc-pool.json`). The
+pool is configured by its `PoolKey` (`ETHERS_V4_POOL_*`); the module computes
+the `PoolId`. Boot refuses a dynamic fee or a hook with swap permissions:
+their quotes can't be exact.
+
 **Thin client**
 - Plain HTML + ES modules, no build step. Pico CSS v2 from
   `cdn.jsdelivr.net/npm/@picocss/pico@2.0.6`.
@@ -195,8 +208,11 @@ skipped failures, and the shared poll.
 - WebSocket upstreams (the ethers feed) can't use WireMock. Use anvil
   (`@hellaweb3/foundryanvil-testcontainers-nodejs`, image pinned in
   `ethers-anvil.ts`) with `MockUniswapV2Pair` and `MockUniswapV3Pool`
-  deployed. `setReserves` mines a real `Sync` log; `v3Swap`/`v3Mint` mine real
-  `Swap`/`Mint` logs. The V3 pool is deployed with the recorded mainnet state
+  deployed, plus `MockUniswapV4PoolManager` and `MockUniswapV4StateView`
+  (`deployMockV4`; `useEthersAnvil(wsUrl, { pair, v3Pool, v4 }, httpUrl?)`).
+  `setReserves` mines a real `Sync` log; `v3Swap`/`v3Mint` mine real
+  `Swap`/`Mint` logs; `v4Swap`/`v4ModifyLiquidity`/`v4SetProtocolFee` mine the
+  `PoolManager`'s logs (`v4Swap` takes a `poolId` to emit for another pool). The V3 pool is deployed with the recorded mainnet state
   and ticks; deploy a fresh one per test when a test mints. Cut the socket with `test/support/tcp-proxy.ts`
   (`dropConnections()`). Before mining a tx a test expects to receive, wait
   for the subscription to be live: the first snapshot event (or, in the chaos
@@ -263,6 +279,19 @@ skipped failures, and the shared poll.
   `eth_chainId` polling) and `HTTP_RPC_TIMEOUT_MS` (ethers' default is 5 min,
   which would stall a stream's `concatMap`). ethers retries 429 itself, but
   not 503 or network errors.
+- Subscribed through a topic filter (`contract.filters.X(topic)`, as the V4
+  `PoolManager` events are, by `PoolId`), ethers v6 passes the handler only
+  the raw-log payload, not decoded args. Decode it with the contract's
+  interface (`listenV4`), never by `args[i]` (failure-state.md #6: a `NaN`
+  tick froze the event loop).
+- V4: ETH is currency0 (native ETH is the zero address), so the V4 price is
+  `sqrtPriceX96² / 2^192` scaled and a **higher tick is a higher ETH price**,
+  the opposite of V3. A buy (USDC in) is `zeroForOne = false`.
+- V4 mainnet charges a protocol fee: the ETH/USDC 0.05% pool's
+  `slot0.protocolFee` is 125 pips each way, so swaps pay 625 pips. `Swap`
+  logs don't carry `lpFee`/`protocolFee`; they come from the last `StateView`
+  read (re-read on `ProtocolFeeUpdated`). A `ModifyLiquidity` with
+  `liquidityDelta` 0 is a fee collection: ignore it.
 - ethers v6 `WebSocketProvider` doesn't reconnect (its `onclose` is
   commented out). A dropped socket silently stops subscriptions, and pending
   requests never settle. `EthersSdkService` handles this. Don't swap it for a
@@ -298,4 +327,7 @@ skipped failures, and the shared poll.
 | `ETHERS_WS_RPC_URL` | Ethereum WebSocket RPC URL (default `wss://ethereum-rpc.publicnode.com`; e2e: anvil via TCP proxy). May contain a key, so only its host is logged |
 | `ETHERS_PAIR_ADDRESS` | Uniswap V2 pair (default USDC/WETH `0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc`; must hold USDC/WETH or boot fails) |
 | `ETHERS_HTTP_RPC_URL` | Optional HTTP JSON-RPC URL (same chain, checked at boot) for reads; subscriptions stay on the WebSocket. Only its host is logged. Chaos e2e: WireMock `/rpc` |
+| `ETHERS_V4_POOL_MANAGER_ADDRESS` | Uniswap V4 `PoolManager` (default mainnet `0x000000000004444c5dc75cB358380D2e3dE08A90`; e2e: mock) |
+| `ETHERS_V4_STATE_VIEW_ADDRESS` | Uniswap V4 `StateView` (default mainnet `0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227`; must read that `PoolManager` or boot fails) |
+| `ETHERS_V4_POOL_FEE` / `ETHERS_V4_POOL_TICK_SPACING` / `ETHERS_V4_POOL_HOOKS` | V4 `PoolKey` (defaults `500` / `10` / zero address: the ETH/USDC 0.05% pool); its `PoolId` must be initialized, no dynamic fee, no swap hooks |
 | `ETHERS_V3_POOL_ADDRESS` | Uniswap V3 pool (default USDC/WETH 0.05% `0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640`; must hold USDC/WETH or boot fails; fee and tick spacing are read from it) |

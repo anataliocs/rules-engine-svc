@@ -4,6 +4,7 @@ import { sharedEventSseStream } from '../common/sse-utils';
 import { EthersService } from './ethers.service';
 import { SpotPriceWithQuotes } from './dto/execution-quote';
 import { V3SpotPriceWithQuotes } from './dto/v3-spot-price';
+import { V4SpotPriceWithQuotes } from './dto/v4-spot-price';
 
 /** First resubscribe delay after the stream fails. It doubles per failed attempt. */
 export const SPOT_PRICE_RETRY_BASE_MS = 1000;
@@ -32,6 +33,16 @@ class EthersSseController {
     MessageEvent<V3SpotPriceWithQuotes>
   >;
 
+  /**
+   * Shared by all clients. Pushed from the V4 `PoolManager`'s `Swap` logs
+   * for the pool's `PoolId` (and `ModifyLiquidity`/`ProtocolFeeUpdated`,
+   * which re-read `StateView`). Emitted when the price, the in-range
+   * liquidity, the liquidity range or a fee changes.
+   */
+  private readonly ethUsdcV4Price$: Observable<
+    MessageEvent<V4SpotPriceWithQuotes>
+  >;
+
   constructor(private readonly ethersService: EthersService) {
     this.ethUsdcPrice$ = sharedEventSseStream(
       this.ethersService.subscribeToSpotPriceForSse(),
@@ -53,6 +64,22 @@ class EthersSseController {
       SPOT_PRICE_RETRY_MAX_MS,
       this.logger,
     );
+    this.ethUsdcV4Price$ = sharedEventSseStream(
+      this.ethersService.subscribeToV4PriceForSse(),
+      (v4) =>
+        [
+          v4.sqrtPriceX96,
+          v4.liquidity,
+          v4.liquidityRange?.tickLower,
+          v4.liquidityRange?.tickUpper,
+          v4.lpFeePips,
+          v4.swapFeePips.buy,
+          v4.swapFeePips.sell,
+        ].join('/'),
+      SPOT_PRICE_RETRY_BASE_MS,
+      SPOT_PRICE_RETRY_MAX_MS,
+      this.logger,
+    );
   }
 
   @Sse('/eth-usdc-price')
@@ -63,6 +90,11 @@ class EthersSseController {
   @Sse('/uniswap-v3/eth-usdc-price')
   ethUsdcV3Price(): Observable<MessageEvent<V3SpotPriceWithQuotes>> {
     return this.ethUsdcV3Price$;
+  }
+
+  @Sse('/uniswap-v4/eth-usdc-price')
+  ethUsdcV4Price(): Observable<MessageEvent<V4SpotPriceWithQuotes>> {
+    return this.ethUsdcV4Price$;
   }
 }
 
