@@ -39,7 +39,7 @@
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.7",
     "@eslint/js": "^9.39.5",
-    "@hellaweb3/foundryanvil-testcontainers-nodejs": "^0.7.1",
+    "@hellaweb3/foundryanvil-testcontainers-nodejs": "^0.7.3",
     "@hellaweb3/wiremock-testcontainers-nodejs": "^0.6.1",
     "@nestjs/cli": "^11.0.24",
     "@nestjs/schematics": "^11.0.10",
