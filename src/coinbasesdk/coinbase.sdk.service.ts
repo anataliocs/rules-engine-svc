@@ -3,6 +3,11 @@ import { CBAdvancedTradeClient } from 'coinbase-api';
 import { CONFIG_OPTIONS, SdkService, SdkServiceBase } from '../sdk/sdk.common';
 import * as coinbaseSdkConfig from './coinbaseSdkConfig';
 
+/** One candle of the public candles endpoint (not exported by `coinbase-api`). */
+export type PublicProductCandle = Awaited<
+  ReturnType<CBAdvancedTradeClient['getPublicProductCandles']>
+>['candles'][number];
+
 /** Response type of the public product endpoint (not exported by `coinbase-api`). */
 export type PublicProduct = Awaited<
   ReturnType<CBAdvancedTradeClient['getPublicProduct']>
@@ -38,6 +43,29 @@ export class CoinbaseSdkService
    */
   getPublicProduct(productId: string): Promise<PublicProduct> {
     return this.rpcServer.getPublicProduct({ product_id: productId });
+  }
+
+  /**
+   * Get a product's one-minute candles between `start` and `end`, newest
+   * first (no auth required). `volume` is in the base currency.
+   * @see https://docs.cdp.coinbase.com/advanced-trade/reference/retailbrokerageapi_getpubliccandles
+   *
+   * @param productId  e.g. `ETH-USDC`
+   * @param start  window start, UNIX seconds
+   * @param end  window end, UNIX seconds
+   */
+  async getPublicProductCandles(
+    productId: string,
+    start: number,
+    end: number,
+  ): Promise<PublicProductCandle[]> {
+    const { candles } = await this.rpcServer.getPublicProductCandles({
+      product_id: productId,
+      start: String(start),
+      end: String(end),
+      granularity: 'ONE_MINUTE',
+    });
+    return candles;
   }
 
   async onModuleInit() {

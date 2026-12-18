@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { from, Observable } from 'rxjs';
+import { Observable } from 'rxjs';
 import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
 import {
   CANDLE_GRANULARITIES,
@@ -8,13 +8,27 @@ import {
   CandleWindow,
   CoinbaseExchangeSdkService,
 } from '../coinbaseexchangesdk/coinbase.exchange.sdk.service';
-import { buildMessageEvent } from '../common/message-utils';
+import { toEthUsdcPriceUpdate } from '../common/price-utils';
+import { sharedPollingStream } from '../common/stream-utils';
 import { Candle } from './dto/candle';
-import { TokenPrice } from './dto/token-price';
+import { CoinbasePriceUpdate, TokenPrice } from './dto/token-price';
+import { TradeCandle } from './dto/trade-candle';
 
-export const DEFAULT_PRODUCT_ID = 'ETH-USDC';
+/** The only product the price feed reads: every price feed prices ETH/USDC. */
+export const ETH_USDC_PRODUCT_ID = 'ETH-USDC';
 export const DEFAULT_CANDLE_PRODUCT_ID = 'ETH-USD';
 export const DEFAULT_CANDLE_GRANULARITY: CandleGranularity = 60;
+
+/** Width of the ETH-USDC trade candles (`_getEthUsdcTradeCandles`), in seconds. */
+export const TRADE_CANDLE_GRANULARITY = 60;
+/**
+ * Trade candles requested per call: the forming one plus 2 closed ones, so
+ * late updates to a bucket that just closed are still seen.
+ */
+export const TRADE_CANDLE_WINDOW_BUCKETS = 3;
+
+export const PRICE_POLL_INTERVAL_MS = 5000;
+export const CANDLE_POLL_INTERVAL_MS = 5000;
 
 /**
  * Candle buckets requested per poll: the forming one plus 4 closed ones. A
@@ -49,13 +63,29 @@ export class CoinbaseService {
   readonly candleProductId: string;
   readonly candleGranularity: CandleGranularity;
 
+  /**
+   * The ETH-USDC price, polled every `PRICE_POLL_INTERVAL_MS` and emitted
+   * when it changes. One poll is shared by every consumer (SSE clients and
+   * services alike), see `sharedPollingStream`. A failed poll, or one that
+   * returns another pair, is logged and skipped.
+   */
+  readonly ethUsdcPrice$: Observable<CoinbasePriceUpdate>;
+
+  /**
+   * The newest candle, emitted whenever any of its OHLCV values change,
+   * which includes updates to the candle still being formed. Shared by every
+   * consumer, see `sharedPollingStream`.
+   */
+  readonly ethUsdCandles$: Observable<Candle>;
+
   constructor(
     private readonly coinbaseSdkService: CoinbaseSdkService,
     private readonly coinbaseExchangeSdkService: CoinbaseExchangeSdkService,
     configService: ConfigService,
   ) {
-    this.productId =
-      configService.get<string>('COINBASE_PRODUCT_ID') ?? DEFAULT_PRODUCT_ID;
+    this.productId = parseProductId(
+      configService.get<string>('COINBASE_PRODUCT_ID'),
+    );
     this.candleProductId =
       configService.get<string>('COINBASE_CANDLE_PRODUCT_ID') ??
       DEFAULT_CANDLE_PRODUCT_ID;
@@ -66,11 +96,24 @@ export class CoinbaseService {
     this.logger.log(
       `Coinbase candle feed product: ${this.candleProductId} @ ${this.candleGranularity}s`,
     );
+    this.ethUsdcPrice$ = sharedPollingStream(
+      this._getEthUsdcPriceUpdate,
+      (update) => update.price,
+      PRICE_POLL_INTERVAL_MS,
+      this.logger,
+    );
+    this.ethUsdCandles$ = sharedPollingStream(
+      this._getLatestCandleJson,
+      ({ start, open, high, low, close, volume }) =>
+        `${start}|${open}|${high}|${low}|${close}|${volume}`,
+      CANDLE_POLL_INTERVAL_MS,
+      this.logger,
+    );
   }
 
   /**
    * SDK Wrapper around `coinbaseSdkService.getPublicProduct()` to transform
-   * the returned product to the `TokenPrice` DTO for use in SSE and REST.
+   * the returned product to the `TokenPrice` DTO.
    */
   readonly _getTokenPriceJson: () => Promise<TokenPrice> =
     async (): Promise<TokenPrice> => {
@@ -88,11 +131,56 @@ export class CoinbaseService {
     };
 
   /**
+   * The current price as a `PriceUpdate`. Rejects when Coinbase reports a
+   * pair other than ETH/USDC, so the stream skips that poll.
+   */
+  readonly _getEthUsdcPriceUpdate = async (): Promise<CoinbasePriceUpdate> => {
+    const tokenPrice = await this._getTokenPriceJson();
+    return toEthUsdcPriceUpdate('coinbase', tokenPrice, {
+      baseToken: tokenPrice.baseCurrency,
+      quoteToken: tokenPrice.quoteCurrency,
+      price: tokenPrice.price,
+      timestamp: tokenPrice.timestamp,
+      blockNumber: null,
+    });
+  };
+
+  /**
+   * SDK Wrapper around `coinbaseSdkService.getPublicProductCandles()`: the
+   * last `TRADE_CANDLE_WINDOW_BUCKETS` one-minute ETH-USDC candles (the
+   * Advanced Trade API, so the ETH-USDC product, unlike the Exchange API
+   * candle feed), oldest first. `end` is now, so each call is a new CDN
+   * cache key (see README, "Candle freshness").
+   */
+  readonly _getEthUsdcTradeCandles = async (
+    now: number = Date.now(),
+  ): Promise<TradeCandle[]> => {
+    const g = TRADE_CANDLE_GRANULARITY;
+    const end = Math.floor(now / 1000);
+    const start =
+      Math.floor(end / g) * g - (TRADE_CANDLE_WINDOW_BUCKETS - 1) * g;
+    const candles = await this.coinbaseSdkService.getPublicProductCandles(
+      this.productId,
+      start,
+      end,
+    );
+    return candles
+      .map((c) => ({
+        productId: this.productId,
+        granularity: g,
+        start: new Date(Number(c.start) * 1000).toISOString(),
+        close: c.close,
+        volume: c.volume,
+      }))
+      .sort((a, b) => a.start.localeCompare(b.start));
+  };
+
+  /**
    * SDK Wrapper around `coinbaseExchangeSdkService.getProductCandles()` to
-   * transform the newest `CandleTuple` to the `Candle` DTO for use in SSE and REST.
+   * transform the newest `CandleTuple` to the `Candle` DTO.
    * Requests only the recent `candleWindow()` so the data is fresh.
    *
-   * Rejects when Coinbase returns no candles, so the SSE stream skips that poll.
+   * Rejects when Coinbase returns no candles, so the stream skips that poll.
    */
   readonly _getLatestCandleJson: () => Promise<Candle> =
     async (): Promise<Candle> => {
@@ -116,30 +204,20 @@ export class CoinbaseService {
         volume,
       };
     };
+}
 
-  /**
-   * For use by SSE Controller to emit a stream of price events.
-   * Convert `Promise<MessageEvent<TokenPrice>>` to `Observable<MessageEvent<TokenPrice>>`
-   *
-   * @returns  `Observable<MessageEvent<TokenPrice>>`
-   */
-  subscribeToPriceForSse(): (
-    n: number,
-  ) => Observable<MessageEvent<TokenPrice>> {
-    return (n: number): Observable<MessageEvent<TokenPrice>> =>
-      from(buildMessageEvent<TokenPrice>(n, this._getTokenPriceJson));
+/**
+ * The price feed's product: always `ETH-USDC`. `COINBASE_PRODUCT_ID` may be
+ * left unset or set to `ETH-USDC`; any other value stops the app at startup
+ * rather than streaming another pair.
+ */
+function parseProductId(raw: string | undefined): string {
+  if (raw === undefined || raw === '' || raw === ETH_USDC_PRODUCT_ID) {
+    return ETH_USDC_PRODUCT_ID;
   }
-
-  /**
-   * For use by SSE Controller to emit a stream of candle events.
-   * Convert `Promise<MessageEvent<Candle>>` to `Observable<MessageEvent<Candle>>`
-   *
-   * @returns  `Observable<MessageEvent<Candle>>`
-   */
-  subscribeToCandlesForSse(): (n: number) => Observable<MessageEvent<Candle>> {
-    return (n: number): Observable<MessageEvent<Candle>> =>
-      from(buildMessageEvent<Candle>(n, this._getLatestCandleJson));
-  }
+  throw new Error(
+    `COINBASE_PRODUCT_ID must be ${ETH_USDC_PRODUCT_ID} (every price feed prices ETH/USDC); got "${raw}"`,
+  );
 }
 
 function parseGranularity(raw: string | undefined): CandleGranularity {

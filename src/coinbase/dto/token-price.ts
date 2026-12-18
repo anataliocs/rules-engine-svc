@@ -1,3 +1,5 @@
+import { PriceUpdate } from '../../common/dto/price-update';
+
 export class TokenPrice {
   /** Coinbase product id, e.g. `ETH-USDC` */
   productId: string;
@@ -9,3 +11,6 @@ export class TokenPrice {
   /** ISO-8601 time the price was fetched */
   timestamp: string;
 }
+
+/** The Coinbase ETH-USDC price as a `PriceUpdate`: `detail` is the `TokenPrice`. */
+export type CoinbasePriceUpdate = PriceUpdate<'coinbase', TokenPrice>;

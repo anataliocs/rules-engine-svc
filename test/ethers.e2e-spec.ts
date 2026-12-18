@@ -4,16 +4,18 @@ import { App } from 'supertest/types';
 import { firstValueFrom, Subscription } from 'rxjs';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
 import { AppModule } from '../src/app.module';
+import { setupApp } from '../src/app.setup';
 import {
   EthersSdkService,
   RECONNECT_BASE_DELAY_MS,
 } from '../src/etherssdk/ethers.sdk.service';
-import { SpotPriceWithQuotes } from '../src/ethers/dto/execution-quote';
-import { USDC_WETH } from '../src/ethers/ethers.service';
-import { SWAP_GAS_UNITS, TICKET_SIZES } from '../src/ethers/execution-quotes';
-import EthersSseController, {
+import { UniswapV2PriceUpdate } from '../src/ethers/dto/price-updates';
+import {
   SPOT_PRICE_RETRY_BASE_MS,
-} from '../src/ethers/ethers.sse.controller';
+  USDC_WETH,
+} from '../src/ethers/ethers.service';
+import { SWAP_GAS_UNITS, TICKET_SIZES } from '../src/ethers/execution-quotes';
+import EthersSseController from '../src/ethers/ethers.sse.controller';
 import {
   startCoinbaseWiremock,
   useCoinbaseWiremock,
@@ -39,7 +41,7 @@ const SSE_PATH = '/ethers/sse/eth-usdc-price/';
 /** Worst case from a dropped socket to a resubscribed stream, with margin. */
 const RECOVERY_MS = (RECONNECT_BASE_DELAY_MS + SPOT_PRICE_RETRY_BASE_MS) * 3;
 
-const idOf = (event: MessageEvent<SpotPriceWithQuotes>): number =>
+const idOf = (event: MessageEvent<UniswapV2PriceUpdate>): number =>
   (event as unknown as { id: number }).id;
 
 /** Polls `check` until it returns true (real timers). */
@@ -90,7 +92,9 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
     const moduleFixture = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
-    return moduleFixture.createNestApplication<INestApplication<App>>();
+    const app = moduleFixture.createNestApplication<INestApplication<App>>();
+    setupApp(app); // as main.ts: CORS and the WebSocket adapter
+    return app;
   }
 
   async function boot(): Promise<INestApplication<App>> {
@@ -106,8 +110,8 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
     const held: Subscription[] = [];
 
     /** Subscribes to the stream for the rest of the test, collecting events. */
-    function collect(): MessageEvent<SpotPriceWithQuotes>[] {
-      const events: MessageEvent<SpotPriceWithQuotes>[] = [];
+    function collect(): MessageEvent<UniswapV2PriceUpdate>[] {
+      const events: MessageEvent<UniswapV2PriceUpdate>[] = [];
       held.push(sse.ethUsdcPrice().subscribe((e) => events.push(e)));
       return events;
     }
@@ -151,7 +155,16 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
       const event = await firstValueFrom(sse.ethUsdcPrice());
 
       expect(event).toMatchObject({ type: 'message', id: 0, retry: 0 });
+      // The PriceUpdate every feed shares; the venue's own DTO is `detail`.
       expect(event.data).toMatchObject({
+        source: 'uniswap-v2',
+        pair: 'ETH/USDC',
+        baseToken: 'ETH',
+        quoteToken: 'USDC',
+        price: event.data.detail.price,
+        blockNumber: block,
+      });
+      expect(event.data.detail).toMatchObject({
         pair,
         baseToken: 'WETH',
         quoteToken: 'USDC',
@@ -168,7 +181,7 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
 
     it("quotes each ticket size with the constant product, the 0.3% fee and the node's gas price", async () => {
       const event = await firstValueFrom(sse.ethUsdcPrice());
-      const { gas, quotes } = event.data;
+      const { gas, quotes } = event.data.detail;
 
       // eth_gasPrice from anvil, not a hard-coded value.
       expect(BigInt(gas.gasPriceWei)).toBeGreaterThan(0n);
@@ -203,7 +216,7 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
       await waitFor(() => events.length === 2);
 
       expect(idOf(events[1])).toBe(1);
-      expect(events[1].data).toMatchObject({
+      expect(events[1].data.detail).toMatchObject({
         price: '2000.000000',
         reserve0: usdc(2000).toString(),
         reserve1: weth(1).toString(),
@@ -235,13 +248,13 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
       await setReserves(anvil, pair, usdc(1700.5), weth(1));
       await waitFor(() => events.length === 3);
 
-      expect(events.map((e) => [idOf(e), e.data.price])).toEqual([
+      expect(events.map((e) => [idOf(e), e.data.detail.price])).toEqual([
         [0, RECORDED_PRICE],
         [1, RECORDED_PRICE],
         [2, '1700.500000'],
       ]);
       const buy1000 = (e: (typeof events)[number]) =>
-        Number(e.data.quotes[TICKET_SIZES.length * 2 - 2].slippageBps);
+        Number(e.data.detail.quotes[TICKET_SIZES.length * 2 - 2].slippageBps);
       expect(buy1000(events[1])).toBeLessThan(buy1000(events[0]));
     });
 
@@ -250,7 +263,9 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
 
       expect(contentType).toContain('text/event-stream');
       expect(frames[0].id).toBe('0');
-      expect(JSON.parse(frames[0].data)).toMatchObject({
+      expect(
+        (JSON.parse(frames[0].data) as UniswapV2PriceUpdate).detail,
+      ).toMatchObject({
         price: RECORDED_PRICE,
         source: 'getReserves',
       });
@@ -267,7 +282,9 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
       const { frames } = await reading;
 
       expect(frames.map((f) => f.id)).toEqual(['0', '1']);
-      expect(JSON.parse(frames[1].data)).toMatchObject({
+      expect(
+        (JSON.parse(frames[1].data) as UniswapV2PriceUpdate).detail,
+      ).toMatchObject({
         price: '1999.250000',
         source: 'Sync',
         transactionHash: receipt.transactionHash,
@@ -304,7 +321,7 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
 
         await waitFor(() => events.length === 2);
         expect(sdk.rpcServerStatus).toBe('Connected');
-        expect(events[1].data).toMatchObject({
+        expect(events[1].data.detail).toMatchObject({
           price: '2000.000000',
           source: 'getReserves',
         });
@@ -312,7 +329,7 @@ describe('Ethers Uniswap V2 spot price (e2e)', () => {
         await waitFor(async () => (await sdk.syncListenerCount()) === 1);
         await setReserves(anvil, pair, usdc(2100), weth(1));
         await waitFor(() => events.length === 3);
-        expect(events[2].data).toMatchObject({
+        expect(events[2].data.detail).toMatchObject({
           price: '2100.000000',
           source: 'Sync',
         });

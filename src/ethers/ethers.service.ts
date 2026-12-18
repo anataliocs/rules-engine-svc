@@ -1,12 +1,25 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { getAddress } from 'ethers';
-import { catchError, concatMap, defer, EMPTY, from, Observable } from 'rxjs';
+import {
+  catchError,
+  concatMap,
+  defer,
+  EMPTY,
+  from,
+  map,
+  Observable,
+} from 'rxjs';
+import { toEthUsdcPriceUpdate } from '../common/price-utils';
+import { sharedEventStream } from '../common/stream-utils';
 import {
   EthersSdkService,
   LiquidityChangeListener,
   PoolLog,
+  SwapAmounts,
   SwapListener,
   SyncListener,
+  V2SwapAmounts,
+  V2SwapListener,
   V3PoolConfig,
   V3PriceState,
   V4PoolChangeListener,
@@ -14,6 +27,11 @@ import {
   V4SwapListener,
 } from '../etherssdk/ethers.sdk.service';
 import { SpotPriceWithQuotes } from './dto/execution-quote';
+import {
+  UniswapV2PriceUpdate,
+  UniswapV3PriceUpdate,
+  UniswapV4PriceUpdate,
+} from './dto/price-updates';
 import { SpotPrice } from './dto/spot-price';
 import { TickRange, V3SpotPriceWithQuotes } from './dto/v3-spot-price';
 import { V4SpotPriceWithQuotes } from './dto/v4-spot-price';
@@ -76,6 +94,11 @@ export const USDC_WETH: PairSpec = {
   },
   base: 'token1',
 };
+
+/** First resubscribe delay after a price stream fails. It doubles per failed attempt. */
+export const SPOT_PRICE_RETRY_BASE_MS = 1000;
+/** Upper bound for the resubscribe delay. */
+export const SPOT_PRICE_RETRY_MAX_MS = 30_000;
 
 /** Fractional digits of `SpotPrice.price`: USDC's precision. */
 export const SPOT_PRICE_DECIMALS = 6;
@@ -185,6 +208,30 @@ export const UNISWAP_V4_ETH_USDC_POOL_KEY: PoolKey = {
   hooks: NO_HOOKS,
 };
 
+/**
+ * A decoded pool event, as it happened on chain: a `Swap` with the amounts
+ * it moved, or a liquidity/fee change (which trades nothing).
+ */
+export type PoolEvent<Swap, NonSwap extends string> =
+  | { event: 'Swap'; swap: Swap; log: PoolLog }
+  | { event: NonSwap; log: PoolLog };
+
+/** The V2 pair's `Swap` (tokens in and out), `Mint` and `Burn` events. */
+export type V2PoolEvent = PoolEvent<V2SwapAmounts, 'Mint' | 'Burn'>;
+/** The V3 pool's `Swap` (signed balance deltas), `Mint` and `Burn` events. */
+export type V3PoolEvent = PoolEvent<SwapAmounts, 'Mint' | 'Burn'>;
+/** The V4 pool's `Swap` (signed deltas), `ModifyLiquidity` and `ProtocolFeeUpdated` events. */
+export type V4PoolEvent = PoolEvent<
+  SwapAmounts,
+  'ModifyLiquidity' | 'ProtocolFeeUpdated'
+>;
+
+/** One SDK listener: how to add it and how to remove it. */
+interface SdkListener {
+  on(): Promise<void>;
+  off(): Promise<void>;
+}
+
 /** A position on chain: a snapshot (no log index) is the end of its block. */
 type ChainPosition = { blockNumber: number; logIndex: number | null };
 
@@ -275,7 +322,82 @@ export class EthersService implements OnModuleInit {
    */
   private v4Fees: { lpFee: number; protocolFee: number };
 
-  constructor(private readonly ethersSdkService: EthersSdkService) {}
+  /**
+   * The Uniswap V2 pair's price and execution quotes, pushed from its
+   * on-chain `Sync` events. Emitted when the reserves change: keyed on both
+   * reserves, not just the price, since added or removed liquidity leaves
+   * the mid price alone but changes every execution quote.
+   *
+   * One upstream subscription is shared by every consumer (SSE clients and
+   * services alike), and resubscribed with backoff after a disconnect. See
+   * `sharedEventStream`.
+   */
+  readonly ethUsdcV2Price$: Observable<UniswapV2PriceUpdate>;
+
+  /**
+   * The Uniswap V3 pool's price, liquidity range and execution quotes,
+   * pushed from its `Swap` events (and `Mint`/`Burn`, which re-read
+   * `slot0`). Emitted when the price, the in-range liquidity or the
+   * liquidity range changes: any of them moves the quotes. Shared like
+   * `ethUsdcV2Price$`.
+   */
+  readonly ethUsdcV3Price$: Observable<UniswapV3PriceUpdate>;
+
+  /**
+   * The Uniswap V4 pool's price, fees, liquidity range and execution quotes,
+   * pushed from the `PoolManager`'s `Swap` logs for the pool's `PoolId`
+   * (and `ModifyLiquidity`/`ProtocolFeeUpdated`, which re-read `StateView`).
+   * Emitted when the price, the in-range liquidity, the liquidity range or a
+   * fee changes. Shared like `ethUsdcV2Price$`.
+   */
+  readonly ethUsdcV4Price$: Observable<UniswapV4PriceUpdate>;
+
+  constructor(private readonly ethersSdkService: EthersSdkService) {
+    // Each DTO carries `baseToken`, `quoteToken`, `price`, `timestamp` and
+    // `blockNumber`, so it describes its own price to `toEthUsdcPriceUpdate`.
+    this.ethUsdcV2Price$ = sharedEventStream(
+      this.v2PricesWithQuotes().pipe(
+        map((v2) => toEthUsdcPriceUpdate('uniswap-v2', v2, v2)),
+      ),
+      ({ detail }) => `${detail.reserve0}/${detail.reserve1}`,
+      SPOT_PRICE_RETRY_BASE_MS,
+      SPOT_PRICE_RETRY_MAX_MS,
+      this.logger,
+    );
+    this.ethUsdcV3Price$ = sharedEventStream(
+      this.v3PricesWithQuotes().pipe(
+        map((v3) => toEthUsdcPriceUpdate('uniswap-v3', v3, v3)),
+      ),
+      ({ detail }) =>
+        [
+          detail.sqrtPriceX96,
+          detail.liquidity,
+          detail.liquidityRange?.tickLower,
+          detail.liquidityRange?.tickUpper,
+        ].join('/'),
+      SPOT_PRICE_RETRY_BASE_MS,
+      SPOT_PRICE_RETRY_MAX_MS,
+      this.logger,
+    );
+    this.ethUsdcV4Price$ = sharedEventStream(
+      this.v4PricesWithQuotes().pipe(
+        map((v4) => toEthUsdcPriceUpdate('uniswap-v4', v4, v4)),
+      ),
+      ({ detail }) =>
+        [
+          detail.sqrtPriceX96,
+          detail.liquidity,
+          detail.liquidityRange?.tickLower,
+          detail.liquidityRange?.tickUpper,
+          detail.lpFeePips,
+          detail.swapFeePips.buy,
+          detail.swapFeePips.sell,
+        ].join('/'),
+      SPOT_PRICE_RETRY_BASE_MS,
+      SPOT_PRICE_RETRY_MAX_MS,
+      this.logger,
+    );
+  }
 
   /**
    * Refuse to start against a V2 pair or V3 pool whose tokens are not
@@ -438,8 +560,9 @@ export class EthersService implements OnModuleInit {
   };
 
   /**
-   * For use by the SSE controller: the pair's spot price and execution
-   * quotes, pushed as the reserves change on chain.
+   * The pair's spot price and execution quotes, pushed as the reserves
+   * change on chain. Cold: each subscription is its own upstream
+   * subscription; consumers use the shared `ethUsdcV2Price$`.
    *
    * On subscribe, it subscribes to `Sync` logs first, then emits a
    * `getReserves` snapshot, so no update falls between the two. Afterwards it
@@ -452,10 +575,10 @@ export class EthersService implements OnModuleInit {
    * nothing blocks the event loop while the gas price is read.
    *
    * Errors when the WebSocket disconnects or the snapshot (or its quotes)
-   * fails. Resubscribe (see `sharedEventSseStream`) to get a fresh snapshot
+   * fails. Resubscribe (see `sharedEventStream`) to get a fresh snapshot
    * and subscription. A `Sync` log that fails to map is logged and skipped.
    */
-  subscribeToSpotPriceForSse(): Observable<SpotPriceWithQuotes> {
+  private v2PricesWithQuotes(): Observable<SpotPriceWithQuotes> {
     return this.spotPrices().pipe(
       concatMap((spot) =>
         from(this._withQuotes(spot)).pipe(
@@ -633,8 +756,9 @@ export class EthersService implements OnModuleInit {
   };
 
   /**
-   * For use by the SSE controller: the V3 pool's exact mid price, liquidity
-   * range and execution quotes, pushed as its state changes on chain.
+   * The V3 pool's exact mid price, liquidity range and execution quotes,
+   * pushed as its state changes on chain. Cold, like `v2PricesWithQuotes`;
+   * consumers use the shared `ethUsdcV3Price$`.
    *
    * On subscribe, it subscribes to `Swap`, `Mint` and `Burn` first, then
    * hydrates from `slot0()`, so no update falls between the two. Each `Swap`
@@ -648,10 +772,10 @@ export class EthersService implements OnModuleInit {
    * time with `concatMap`, so updates keep their on-chain order.
    *
    * Errors when the WebSocket disconnects or the start-up read (or its
-   * quotes) fails; resubscribe (see `sharedEventSseStream`) for a fresh
+   * quotes) fails; resubscribe (see `sharedEventStream`) for a fresh
    * start with an empty tick cache. A later update that fails is skipped.
    */
-  subscribeToV3PriceForSse(): Observable<V3SpotPriceWithQuotes> {
+  private v3PricesWithQuotes(): Observable<V3SpotPriceWithQuotes> {
     return defer(() => {
       const cache = emptyTickCache();
       return this.v3Updates(cache).pipe(
@@ -680,8 +804,16 @@ export class EthersService implements OnModuleInit {
         subscriber.next(update);
       };
 
-      const onSwap: SwapListener = (state, log) =>
-        emit({ state, source: 'Swap', ...log });
+      const onSwap: SwapListener = (swap, log) =>
+        emit({
+          state: {
+            sqrtPriceX96: swap.sqrtPriceX96,
+            tick: swap.tick,
+            liquidity: swap.liquidity,
+          },
+          source: 'Swap',
+          ...log,
+        });
       const onLiquidityChange: LiquidityChangeListener = (source, log) => {
         cache.stale = true;
         this._getV3Snapshot({ source, ...log }).then(emit, (err: Error) =>
@@ -800,8 +932,9 @@ export class EthersService implements OnModuleInit {
   };
 
   /**
-   * For use by the SSE controller: the V4 pool's exact mid price, liquidity
-   * range, fees and execution quotes, pushed as its state changes on chain.
+   * The V4 pool's exact mid price, liquidity range, fees and execution
+   * quotes, pushed as its state changes on chain. Cold, like
+   * `v2PricesWithQuotes`; consumers use the shared `ethUsdcV4Price$`.
    *
    * On subscribe, it subscribes to the singleton `PoolManager`'s `Swap`,
    * `ModifyLiquidity` and `ProtocolFeeUpdated` logs filtered by the pool's
@@ -817,10 +950,10 @@ export class EthersService implements OnModuleInit {
    * `concatMap`, so updates keep their on-chain order.
    *
    * Errors when the WebSocket disconnects or the start-up read (or its
-   * quotes) fails; resubscribe (see `sharedEventSseStream`). A later update
+   * quotes) fails; resubscribe (see `sharedEventStream`). A later update
    * that fails is skipped.
    */
-  subscribeToV4PriceForSse(): Observable<V4SpotPriceWithQuotes> {
+  private v4PricesWithQuotes(): Observable<V4SpotPriceWithQuotes> {
     return defer(() => {
       const cache = emptyTickCache();
       return this.v4Updates(cache).pipe(
@@ -896,6 +1029,99 @@ export class EthersService implements OnModuleInit {
           this.ethersSdkService.offV4PoolChange(onPoolChange),
         ]).catch((err: Error) =>
           this.logger.warn(`Failed to remove V4 listeners: ${err.message}`),
+        );
+      };
+    });
+  }
+
+  /**
+   * The V2 pair's events as they are mined: each `Swap` with the amounts of
+   * each token in and out, and each `Mint`/`Burn`. Cold and live only: no
+   * snapshot, nothing replayed. Errors when the WebSocket disconnects.
+   */
+  v2PoolEvents(): Observable<V2PoolEvent> {
+    const sdk = this.ethersSdkService;
+    return this.poolEvents<V2PoolEvent>('V2 pool event', (next) => {
+      const onSwap: V2SwapListener = (swap, log) =>
+        next({ event: 'Swap', swap, log });
+      const onLiquidity: LiquidityChangeListener = (event, log) =>
+        next({ event, log });
+      return [
+        { on: () => sdk.onV2Swap(onSwap), off: () => sdk.offV2Swap(onSwap) },
+        {
+          on: () => sdk.onV2LiquidityChange(onLiquidity),
+          off: () => sdk.offV2LiquidityChange(onLiquidity),
+        },
+      ];
+    });
+  }
+
+  /**
+   * The V3 pool's events as they are mined: each `Swap` with its signed
+   * `amount0`/`amount1`, and each `Mint`/`Burn`. Like `v2PoolEvents`.
+   */
+  v3PoolEvents(): Observable<V3PoolEvent> {
+    const sdk = this.ethersSdkService;
+    return this.poolEvents<V3PoolEvent>('V3 pool event', (next) => {
+      const onSwap: SwapListener = ({ amount0, amount1 }, log) =>
+        next({ event: 'Swap', swap: { amount0, amount1 }, log });
+      const onLiquidity: LiquidityChangeListener = (event, log) =>
+        next({ event, log });
+      return [
+        { on: () => sdk.onSwap(onSwap), off: () => sdk.offSwap(onSwap) },
+        {
+          on: () => sdk.onLiquidityChange(onLiquidity),
+          off: () => sdk.offLiquidityChange(onLiquidity),
+        },
+      ];
+    });
+  }
+
+  /**
+   * The V4 pool's `PoolManager` events as they are mined: each `Swap` with
+   * its signed `amount0`/`amount1`, and each `ModifyLiquidity` (fee
+   * collections included) and `ProtocolFeeUpdated`. Like `v2PoolEvents`.
+   */
+  v4PoolEvents(): Observable<V4PoolEvent> {
+    const sdk = this.ethersSdkService;
+    return this.poolEvents<V4PoolEvent>('V4 pool event', (next) => {
+      const onSwap: V4SwapListener = ({ amount0, amount1 }, log) =>
+        next({ event: 'Swap', swap: { amount0, amount1 }, log });
+      const onChange: V4PoolChangeListener = ({ event }, log) =>
+        next({ event, log });
+      return [
+        { on: () => sdk.onV4Swap(onSwap), off: () => sdk.offV4Swap(onSwap) },
+        {
+          on: () => sdk.onV4PoolChange(onChange),
+          off: () => sdk.offV4PoolChange(onChange),
+        },
+      ];
+    });
+  }
+
+  /**
+   * Passes what the SDK listeners from `listeners(next)` report to the
+   * subscriber, until the WebSocket disconnects (an error). The listeners
+   * are removed on unsubscribe.
+   */
+  private poolEvents<T>(
+    label: string,
+    listeners: (next: (event: T) => void) => SdkListener[],
+  ): Observable<T> {
+    return new Observable<T>((subscriber) => {
+      const registered = listeners((event) => subscriber.next(event));
+      const removeDisconnectListener = this.ethersSdkService.onDisconnect(() =>
+        subscriber.error(new Error('RPC WebSocket disconnected')),
+      );
+      registered
+        .reduce((added, l) => added.then(() => l.on()), Promise.resolve())
+        .catch((err: Error) => subscriber.error(err));
+      return () => {
+        removeDisconnectListener();
+        Promise.all(registered.map((l) => l.off())).catch((err: Error) =>
+          this.logger.warn(
+            `Failed to remove ${label} listeners: ${err.message}`,
+          ),
         );
       };
     });

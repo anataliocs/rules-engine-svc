@@ -71,5 +71,7 @@ export function v4PoolFromEnv(configService: ConfigService): {
   ],
   controllers: [EthersSseController],
   providers: [EthersService],
+  // Other modules can import EthersModule to consume the price streams.
+  exports: [EthersService],
 })
 export class EthersModule {}

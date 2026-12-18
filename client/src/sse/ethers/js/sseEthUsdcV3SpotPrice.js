@@ -20,7 +20,7 @@ const SOURCES = {
 // Spot price headline and pool state, alongside the shared SSEConnect message log.
 let lastPrice;
 eventSource.eventSource.addEventListener('message', (msg) => {
-  const data = JSON.parse(msg.data);
+  const { detail: data } = JSON.parse(msg.data); // PriceUpdate → pool DTO
   const price = Number(data.price);
   const priceEl = $('#price');
   priceEl.textContent = `${usd(data.price, 6)} ${data.quoteToken}`;
@@ -66,7 +66,7 @@ const cell = (text, className = '') => {
   return td;
 };
 eventSource.eventSource.addEventListener('message', (msg) => {
-  const { lpFeeBps, gas, quotes } = JSON.parse(msg.data);
+  const { lpFeeBps, gas, quotes } = JSON.parse(msg.data).detail;
   if (!quotes) return;
   $('#lp-fee').textContent = `${lpFeeBps / 100}%`;
   $('#gas-price').textContent = (Number(gas.gasPriceWei) / 1e9).toFixed(3);

@@ -9,7 +9,7 @@ const eventSource = new SSEConnect(
 // Latest price headline, alongside the shared SSEConnect message log.
 let lastPrice;
 eventSource.eventSource.addEventListener('message', (msg) => {
-  const data = JSON.parse(msg.data);
+  const { detail: data } = JSON.parse(msg.data); // PriceUpdate → TokenPrice
   const price = Number(data.price);
   const priceEl = document.querySelector('#price');
   priceEl.textContent = `${price.toFixed(2)} ${data.quoteCurrency}`;

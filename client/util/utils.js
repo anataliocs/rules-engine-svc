@@ -1,4 +1,4 @@
-export function createLinkCoinbase(tokenPrice) {
+export function createLinkCoinbase({ detail: tokenPrice }) {
   const link = document.createElement('a');
   link.href = `https://www.coinbase.com/advanced-trade/spot/${tokenPrice.productId}`;
   link.text = `${tokenPrice.productId} @ ${tokenPrice.price} ${tokenPrice.quoteCurrency} - View on Coinbase`;
@@ -16,7 +16,7 @@ export function createLinkCoinbaseCandle(candle) {
   return link;
 }
 
-export function createLinkEthersSpotPrice(spotPrice) {
+export function createLinkEthersSpotPrice({ detail: spotPrice }) {
   const link = document.createElement('a');
   link.href = spotPrice.transactionHash
     ? `https://etherscan.io/tx/${spotPrice.transactionHash}`
@@ -29,7 +29,7 @@ export function createLinkEthersSpotPrice(spotPrice) {
   return link;
 }
 
-export function createLinkEthersV3SpotPrice(v3) {
+export function createLinkEthersV3SpotPrice({ detail: v3 }) {
   const link = document.createElement('a');
   link.href = v3.transactionHash
     ? `https://etherscan.io/tx/${v3.transactionHash}`
@@ -42,7 +42,7 @@ export function createLinkEthersV3SpotPrice(v3) {
   return link;
 }
 
-export function createLinkEthersV4SpotPrice(v4) {
+export function createLinkEthersV4SpotPrice({ detail: v4 }) {
   const link = document.createElement('a');
   link.href = v4.transactionHash
     ? `https://etherscan.io/tx/${v4.transactionHash}`

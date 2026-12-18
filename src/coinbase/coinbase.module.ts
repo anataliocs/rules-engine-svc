@@ -31,5 +31,7 @@ import CoinbaseSseController from './coinbase.sse.controller';
   ],
   controllers: [CoinbaseSseController],
   providers: [CoinbaseService],
+  // Other modules can import CoinbaseModule to consume the price streams.
+  exports: [CoinbaseService],
 })
 export class CoinbaseModule {}

@@ -4,9 +4,9 @@ import { App } from 'supertest/types';
 import { firstValueFrom, take, toArray } from 'rxjs';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
 import { AppModule } from '../src/app.module';
-import CoinbaseSseController, {
-  CANDLE_POLL_INTERVAL_MS,
-} from '../src/coinbase/coinbase.sse.controller';
+import { setupApp } from '../src/app.setup';
+import { CANDLE_POLL_INTERVAL_MS } from '../src/coinbase/coinbase.service';
+import CoinbaseSseController from '../src/coinbase/coinbase.sse.controller';
 import { Candle } from '../src/coinbase/dto/candle';
 import {
   addStubs,
@@ -92,6 +92,7 @@ describe('Coinbase OHLCV candles (e2e)', () => {
       imports: [AppModule],
     }).compile();
     app = moduleFixture.createNestApplication();
+    setupApp(app); // as main.ts: CORS and the WebSocket adapter
     await app.init();
     sse = app.get(CoinbaseSseController);
   });
@@ -178,8 +179,8 @@ describe('Coinbase OHLCV candles (e2e)', () => {
 
       expect(events.map((e) => [idOf(e), e.data.start, e.data.close])).toEqual([
         [0, toCandle(NEWEST).start, NEWEST[4]],
-        [2, toCandle(NEWEST).start, NEWEST[4] + 1], // tick 1 unchanged
-        [3, toCandle(nextBucket(0)).start, NEWEST[4] + 2],
+        [1, toCandle(NEWEST).start, NEWEST[4] + 1], // poll 2 was unchanged: no event
+        [2, toCandle(nextBucket(0)).start, NEWEST[4] + 2],
       ]);
       expect(events[1].data.volume).toBe(NEWEST[5] + 5);
       expect(await wiremock.countRequests(ethUsdCandlePolls)).toBe(4);
@@ -203,7 +204,7 @@ describe('Coinbase OHLCV candles (e2e)', () => {
 
       const event = await firstValueFrom(sse.ethUsdCandles());
 
-      expect(idOf(event)).toBe(2);
+      expect(idOf(event)).toBe(0); // ids count events sent, not polls
       expect(event.data).toEqual(toCandle(NEWEST));
       expect(await wiremock.countRequests(ethUsdCandlePolls)).toBe(3);
     },

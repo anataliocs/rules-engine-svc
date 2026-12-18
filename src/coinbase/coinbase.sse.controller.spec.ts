@@ -29,6 +29,9 @@ const candle = (time: number, close: number, volume = 10): CandleTuple => [
 
 const T0 = 1796006040; // 2026-11-30T02:34:00Z
 
+const idOf = (event: MessageEvent<unknown>): number =>
+  (event as unknown as { id: number }).id;
+
 describe('CoinbaseSseController', () => {
   let controller: CoinbaseSseController;
   let getPublicProduct: jest.Mock;
@@ -61,7 +64,7 @@ describe('CoinbaseSseController', () => {
 
   afterEach(() => jest.useRealTimers());
 
-  it('emits mapped TokenPrice events, skipping unchanged prices and failed polls', async () => {
+  it('emits ETH/USDC PriceUpdate events, skipping unchanged prices and failed polls', async () => {
     getPublicProduct
       .mockResolvedValueOnce(product('1650.00'))
       .mockResolvedValueOnce(product('1650.00')) // duplicate -> skipped
@@ -75,14 +78,42 @@ describe('CoinbaseSseController', () => {
     const [first, second] = await events;
 
     expect(getPublicProduct).toHaveBeenCalledWith('ETH-USDC');
-    expect(first.data).toMatchObject({
-      productId: 'ETH-USDC',
-      baseCurrency: 'ETH',
-      quoteCurrency: 'USDC',
+    expect(first.data).toEqual({
+      source: 'coinbase',
+      pair: 'ETH/USDC',
+      baseToken: 'ETH',
+      quoteToken: 'USDC',
       price: '1650.00',
-      priceChangePercent24h: '1.5',
+      timestamp: expect.any(String) as string,
+      blockNumber: null,
+      detail: {
+        productId: 'ETH-USDC',
+        baseCurrency: 'ETH',
+        quoteCurrency: 'USDC',
+        price: '1650.00',
+        priceChangePercent24h: '1.5',
+        timestamp: first.data.timestamp,
+      },
     });
     expect(second.data.price).toBe('1651.25');
+  });
+
+  it('numbers SSE events from 0 and gives every client the same ids', async () => {
+    getPublicProduct
+      .mockResolvedValueOnce(product('1650.00'))
+      .mockResolvedValueOnce(product('1650.00')) // unchanged: not an event
+      .mockResolvedValueOnce(product('1651.25'));
+
+    const ids: number[] = [];
+    const first = controller
+      .ethUsdcPrice()
+      .subscribe((event) => ids.push(idOf(event)));
+    await jest.advanceTimersByTimeAsync(5000 * 2);
+    const late = await firstValueFrom(controller.ethUsdcPrice());
+
+    expect(ids).toEqual([0, 1]);
+    expect(idOf(late)).toBe(1); // the replayed event keeps its id
+    first.unsubscribe();
   });
 
   it('shares one poll between clients and replays the latest price to late joiners', async () => {

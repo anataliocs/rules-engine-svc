@@ -4,6 +4,7 @@ import request from 'supertest';
 import { App } from 'supertest/types';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
 import { AppModule } from './../src/app.module';
+import { setupApp } from './../src/app.setup';
 import {
   startCoinbaseWiremock,
   useCoinbaseWiremock,
@@ -31,6 +32,7 @@ describe('AppController (e2e)', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication();
+    setupApp(app); // as main.ts: CORS and the WebSocket adapter
     await app.init();
   });
 

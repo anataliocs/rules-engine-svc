@@ -5,15 +5,17 @@ import { Subscription } from 'rxjs';
 import { Network, StartedNetwork } from 'testcontainers';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
 import { AppModule } from '../src/app.module';
+import { setupApp } from '../src/app.setup';
 import {
   EthersSdkService,
   RECONNECT_BASE_DELAY_MS,
 } from '../src/etherssdk/ethers.sdk.service';
-import { SpotPriceWithQuotes } from '../src/ethers/dto/execution-quote';
-import { V3SpotPriceWithQuotes } from '../src/ethers/dto/v3-spot-price';
-import EthersSseController, {
-  SPOT_PRICE_RETRY_BASE_MS,
-} from '../src/ethers/ethers.sse.controller';
+import {
+  UniswapV2PriceUpdate,
+  UniswapV3PriceUpdate,
+} from '../src/ethers/dto/price-updates';
+import { SPOT_PRICE_RETRY_BASE_MS } from '../src/ethers/ethers.service';
+import EthersSseController from '../src/ethers/ethers.sse.controller';
 import {
   startCoinbaseWiremock,
   useCoinbaseWiremock,
@@ -142,14 +144,14 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
   let pool: `0x${string}`;
   const held: Subscription[] = [];
 
-  function collectV2(): MessageEvent<SpotPriceWithQuotes>[] {
-    const events: MessageEvent<SpotPriceWithQuotes>[] = [];
+  function collectV2(): MessageEvent<UniswapV2PriceUpdate>[] {
+    const events: MessageEvent<UniswapV2PriceUpdate>[] = [];
     held.push(sse.ethUsdcPrice().subscribe((e) => events.push(e)));
     return events;
   }
 
-  function collectV3(): MessageEvent<V3SpotPriceWithQuotes>[] {
-    const events: MessageEvent<V3SpotPriceWithQuotes>[] = [];
+  function collectV3(): MessageEvent<UniswapV3PriceUpdate>[] {
+    const events: MessageEvent<UniswapV3PriceUpdate>[] = [];
     held.push(sse.ethUsdcV3Price().subscribe((e) => events.push(e)));
     return events;
   }
@@ -169,6 +171,7 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
       imports: [AppModule],
     }).compile();
     app = moduleFixture.createNestApplication<INestApplication<App>>();
+    setupApp(app); // as main.ts: CORS and the WebSocket adapter
     await app.init();
     sse = app.get(EthersSseController);
     sdk = app.get(EthersSdkService);
@@ -190,7 +193,9 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
     await setReserves(anvil, pair, usdc(2000), weth(1));
     await waitFor(() => events.length === 2);
 
-    expect(events.map((e) => [e.data.source, e.data.price])).toEqual([
+    expect(
+      events.map((e) => [e.data.detail.source, e.data.detail.price]),
+    ).toEqual([
       ['getReserves', RECORDED_PRICE],
       ['Sync', '2000.000000'],
     ]);
@@ -222,16 +227,16 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
       await setReserves(anvil, pair, usdc(2000), weth(1));
       await waitFor(() => events.length === 2);
 
-      expect(events[1].data).toMatchObject({
+      expect(events[1].data.detail).toMatchObject({
         source: 'Sync',
         price: '2000.000000',
       });
       // The snapshot block's gas price, repriced in USDC at the new mid.
-      expect(events[1].data.gas.gasPriceWei).toBe(
-        events[0].data.gas.gasPriceWei,
+      expect(events[1].data.detail.gas.gasPriceWei).toBe(
+        events[0].data.detail.gas.gasPriceWei,
       );
-      expect(Number(events[1].data.gas.cost)).toBeGreaterThan(
-        Number(events[0].data.gas.cost),
+      expect(Number(events[1].data.detail.gas.cost)).toBeGreaterThan(
+        Number(events[0].data.detail.gas.cost),
       );
       // ethers does not retry a 503.
       expect(await wiremock.countRequests(callsTo('eth_gasPrice'))).toBe(1);
@@ -252,7 +257,7 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
         expect(Date.now() - started).toBeGreaterThanOrEqual(
           SPOT_PRICE_RETRY_BASE_MS,
         );
-        expect(events[0].data).toMatchObject({
+        expect(events[0].data.detail).toMatchObject({
           source: 'getReserves',
           price: RECORDED_PRICE,
         });
@@ -307,12 +312,12 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
         await waitFor(() => events.length === 2);
 
         // Updates are mapped in order: the Mint would have come first.
-        expect(events.map((e) => [idOf(e), e.data.source])).toEqual([
+        expect(events.map((e) => [idOf(e), e.data.detail.source])).toEqual([
           [0, 'slot0'],
           [1, 'Swap'],
         ]);
-        expect(events[1].data.quotes).toHaveLength(10);
-        expect(events[1].data.liquidity).toBe(
+        expect(events[1].data.detail.quotes).toHaveLength(10);
+        expect(events[1].data.detail.liquidity).toBe(
           (RECORDED_V3.liquidity * 2n).toString(),
         );
         // Same subscription throughout: no resubscribe.
@@ -357,7 +362,9 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
         await waitFor(() => events.length === 2);
 
         // The snapshot was older than (or equal to) the first Sync: dropped.
-        expect(events.map((e) => [e.data.source, e.data.price])).toEqual([
+        expect(
+          events.map((e) => [e.data.detail.source, e.data.detail.price]),
+        ).toEqual([
           ['Sync', '2000.000000'],
           ['Sync', '2100.000000'],
         ]);
@@ -378,7 +385,7 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
       const events = collectV2();
       await waitFor(() => events.length === 1);
 
-      expect(events[0].data).toMatchObject({
+      expect(events[0].data.detail).toMatchObject({
         source: 'getReserves',
         price: RECORDED_PRICE,
       });
@@ -409,7 +416,7 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
 
         await waitFor(() => events.length === 2);
         expect(sdk.rpcServerStatus).toBe('Connected');
-        expect(events[1].data).toMatchObject({
+        expect(events[1].data.detail).toMatchObject({
           source: 'getReserves',
           price: '2000.000000',
         });
@@ -418,7 +425,7 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
         await waitFor(async () => (await sdk.syncListenerCount()) === 1);
         await setReserves(anvil, pair, usdc(2100), weth(1));
         await waitFor(() => events.length === 3);
-        expect(events[2].data).toMatchObject({
+        expect(events[2].data.detail).toMatchObject({
           source: 'Sync',
           price: '2100.000000',
         });
@@ -440,7 +447,7 @@ describe('Ethers feeds under RPC faults (e2e, WireMock + Toxiproxy in front of a
         await waitFor(() => events.length === 3, LATENCY_MS * 3);
 
         expect(Date.now() - mined).toBeGreaterThanOrEqual(LATENCY_MS);
-        expect(events.map((e) => [idOf(e), e.data.price])).toEqual([
+        expect(events.map((e) => [idOf(e), e.data.detail.price])).toEqual([
           [0, RECORDED_PRICE],
           [1, '2000.000000'],
           [2, '2100.000000'],

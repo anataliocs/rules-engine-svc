@@ -11,7 +11,7 @@ export interface CoinbaseSdkConfig {
   apiSecret?: string;
   /*
    * Override the API protocol + domain. Defaults to https://api.coinbase.com.
-   * Example: the WireMock container URL in e2e tests.
+   * Example: a local mock server URL.
    */
   baseUrl?: string;
 }

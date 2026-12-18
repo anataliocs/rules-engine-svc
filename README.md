@@ -11,6 +11,19 @@ Uniswap events, and pushes both to clients as reactive, non-blocking [RxJS](http
 | ETH/USDC on-chain spot price | `GET /ethers/sse/eth-usdc-price/` | Ethereum WebSocket JSON-RPC: the Uniswap V2 USDC/WETH pair's `Sync` events (`eth_subscribe`) | the pool's reserve ratio changes on chain (pushed, not polled) |
 | ETH/USDC Uniswap V3 spot price, liquidity range and execution quotes | `GET /ethers/sse/uniswap-v3/eth-usdc-price/` | Ethereum WebSocket JSON-RPC: the Uniswap V3 USDC/WETH 0.05% pool's `slot0()`, ticks and `Swap`/`Mint`/`Burn` events | the pool's price, in-range liquidity or liquidity range changes on chain (pushed) |
 | ETH/USDC Uniswap V4 spot price, fees, liquidity range and execution quotes | `GET /ethers/sse/uniswap-v4/eth-usdc-price/` | Ethereum WebSocket JSON-RPC: the singleton `PoolManager`'s `Swap`/`ModifyLiquidity`/`ProtocolFeeUpdated` events filtered by the native-ETH/USDC 0.05% pool's `PoolId`, and the `StateView` lens (`getSlot0`, `getLiquidity`, ticks) | the pool's price, in-range liquidity, liquidity range or fees change on chain (pushed) |
+| ETH/USDC trade volume per source: the weights for a volume-weighted average price (VWAP) | `GET /vwap/sse/{source}/eth-usdc-volume/`, `{source}` = `coinbase`, `uniswap-v2`, `uniswap-v3` or `uniswap-v4` | Coinbase: the Advanced Trade API's ETH-USDC one-minute candles. Uniswap: the pools' `Swap` logs, and their liquidity events | a trade happens (Uniswap: each `Swap`; Coinbase: a candle's volume grew between 5 s polls), or liquidity changes (volume 0) |
+| Rolling ETH/USDC VWAP: one composite price across every source, over the last 5 minutes | `GET /vwap/sse/eth-usdc-vwap/` | The four volume streams above | a volume tick arrives from any source (appended to it), or a trade leaves the window |
+| The rolling VWAP and the volume streams, over WebSocket | `ws://127.0.0.1:3000/vwap/ws`: subscribe to topics `vwap`, `volume/{source}` | The same streams as the two rows above | as over SSE |
+
+The four price feeds (Coinbase and Uniswap V2, V3 and V4) all price
+**ETH/USDC** and all emit one shape, `PriceUpdate` (see
+[One price shape for every source](#one-price-shape-for-every-source)), so
+they can be merged into one stream. The candle feed is separate: it streams
+OHLCV `Candle`s, not prices. The `vwap` module streams the volume traded on
+each of the four sources (see [VWAP: trade volume per
+source](#vwap-trade-volume-per-source)), and weighs them into one rolling
+composite price (see [Rolling VWAP: one composite
+price](#rolling-vwap-one-composite-price)).
 
 The Coinbase endpoints are public market data, so no Coinbase account or API
 key is needed. The on-chain feed defaults to a public, keyless WebSocket RPC
@@ -18,54 +31,157 @@ node (`wss://ethereum-rpc.publicnode.com`).
 
 ## Quick start
 
-Requires Node.js ≥ 22.22 and pnpm 12 (pinned by `packageManager` in
-`package.json`). Docker is needed only for the e2e tests.
+Requires Node.js ≥ 22.22 and pnpm 10 (pinned by `packageManager` in
+`package.json`).
+
+The app runs in one of two modes:
+
+| Mode | Command | Upstreams |
+| --- | --- | --- |
+| **Local** | `pnpm start:local` | Local stand-ins for Coinbase and an Ethereum node, started with the app. No network or keys needed, synthetic prices. See [Local mode](#local-mode-no-network-needed) |
+| **Live** | `pnpm start:dev` | The real Coinbase APIs and Ethereum mainnet (a public WebSocket RPC node by default) |
+
+Both serve the API on http://127.0.0.1:3000 in watch mode, with the same
+endpoints and event shapes.
 
 ```shell
 pnpm install
-pnpm start:dev                          # http://127.0.0.1:3000
+pnpm start:local                        # or: pnpm start:dev for live data
+# then, in another terminal:
 ./scripts/coinbase/sse-curl.sh          # stream ETH-USDC prices in the terminal
 ./scripts/coinbase/sse-candles-curl.sh  # stream ETH-USD candles in the terminal
 ./scripts/ethers/sse-curl.sh            # stream the on-chain ETH/USDC spot price
 ./scripts/ethers/sse-uniswap-v3-curl.sh # stream the Uniswap V3 price, range and quotes
 ./scripts/ethers/sse-uniswap-v4-curl.sh # stream the Uniswap V4 price, fees, range and quotes
+./scripts/vwap/sse-volume-curl.sh uniswap-v3 # stream a source's trade volume (coinbase, uniswap-v2/v3/v4)
+./scripts/vwap/sse-vwap-curl.sh         # stream the rolling VWAP across every source
+./scripts/vwap/ws-client.mjs vwap volume/uniswap-v3 # the same over WebSocket (Node.js, no curl)
 ```
 
 Example events:
 
 ```text
 id: 0
-data: {"productId":"ETH-USDC","baseCurrency":"ETH","quoteCurrency":"USDC","price":"1647.13","priceChangePercent24h":"0.4966","timestamp":"2026-11-30T01:36:19.883Z"}
+data: {"source":"coinbase","pair":"ETH/USDC","baseToken":"ETH","quoteToken":"USDC","price":"1647.13","timestamp":"2026-11-30T01:36:19.883Z","blockNumber":null,"detail":{"productId":"ETH-USDC","baseCurrency":"ETH","quoteCurrency":"USDC","price":"1647.13","priceChangePercent24h":"0.4966","timestamp":"2026-11-30T01:36:19.883Z"}}
 
 id: 0
 data: {"productId":"ETH-USD","granularity":60,"start":"2026-11-30T02:47:00.000Z","open":1669.05,"high":1669.97,"low":1668.78,"close":1669.05,"volume":7.86674716}
 
 id: 1
-data: {"pair":"0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc","baseToken":"WETH","quoteToken":"USDC","price":"1660.749526","reserve0":"8289433200970","reserve1":"4991380739688467948401","source":"Sync","blockNumber":26531655,"transactionHash":"0x5549…271d","logIndex":271,"timestamp":"2026-12-01T00:22:52.592Z"}
+data: {"source":"uniswap-v2","pair":"ETH/USDC","baseToken":"ETH","quoteToken":"USDC","price":"1660.749526","timestamp":"2026-12-01T00:22:52.592Z","blockNumber":26531655,"detail":{"pair":"0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc","baseToken":"WETH","quoteToken":"USDC","price":"1660.749526","reserve0":"8289433200970","reserve1":"4991380739688467948401","source":"Sync","blockNumber":26531655,"transactionHash":"0x5549…271d","logIndex":271,"timestamp":"2026-12-01T00:22:52.592Z","lpFeeBps":30,"gas":{…},"quotes":[…]}}
 ```
+
+The V2, V3 and V4 `detail`s also carry `lpFeeBps`, `gas` and `quotes`
+(trimmed above).
 
 ### Thin clients
 
-Plain HTML plus ES modules, with no build step. Open these from WebStorm
-(right-click → **Open in Browser**), which serves them on port 63342. That
-origin is allowed by CORS in `src/main.ts`.
+Plain HTML plus ES modules, with no build step. Each page opens an
+`EventSource` on the API at `http://127.0.0.1:3000` (the API must be running,
+in either mode) and reads the source's DTO from each event's `detail`.
 
-- `client/src/sse/coinbase/coinbase-cex-advanced-trade-api-eth-usdc-price.html`: Coinbase CEX live price (Advanced Trade API) with the 24h change.
-- `client/src/sse/coinbase/coinbase-cex-exchange-api-eth-usd-candles.html`: Coinbase CEX candles (Exchange API), the current candle's OHLCV
-  and a table of recent candles. The table updates the forming candle in place.
-- `client/src/sse/ethers/uniswap-v2-dex-onchain-ethers-eth-usdc-spot-price.html`: the Uniswap V2 DEX on-chain spot price with
-  its block, its source (snapshot or `Sync` event), the pool's reserves, and
-  Etherscan links.
-- `client/src/sse/ethers/uniswap-v3-dex-onchain-ethers-eth-usdc-spot-price.html`: the Uniswap V3 DEX exact mid price,
-  `sqrtPriceX96`, tick and in-range liquidity, the mid price placed inside its
-  liquidity range and tick-spacing bucket, and an execution table per ticket
-  size (Δ from spot, LP fee, price impact, all-in price and what leaves the wallet).
-- `client/src/sse/ethers/uniswap-v4-dex-onchain-ethers-eth-usdc-spot-price.html`: the same for the Uniswap V4 DEX pool,
-  plus its identity (`PoolManager`, `StateView`, `PoolKey`, `PoolId`), its fees per direction (LP, protocol, total)
-  and a protocol fee column in the execution table.
+| Page (under `client/src/sse/`) | Shows |
+| --- | --- |
+| `coinbase/coinbase-cex-advanced-trade-api-eth-usdc-price.html` | Coinbase CEX live price (Advanced Trade API) with the 24h change |
+| `coinbase/coinbase-cex-exchange-api-eth-usd-candles.html` | Coinbase CEX candles (Exchange API): the current candle's OHLCV and a table of recent candles. The table updates the forming candle in place |
+| `ethers/uniswap-v2-dex-onchain-ethers-eth-usdc-spot-price.html` | The Uniswap V2 DEX on-chain spot price with its block, its source (snapshot or `Sync` event), the pool's reserves, and Etherscan links |
+| `ethers/uniswap-v3-dex-onchain-ethers-eth-usdc-spot-price.html` | The Uniswap V3 DEX exact mid price, `sqrtPriceX96`, tick and in-range liquidity, the mid price placed inside its liquidity range and tick-spacing bucket, and an execution table per ticket size (Δ from spot, LP fee, price impact, all-in price and what leaves the wallet) |
+| `ethers/uniswap-v4-dex-onchain-ethers-eth-usdc-spot-price.html` | The same for the Uniswap V4 DEX pool, plus its identity (`PoolManager`, `StateView`, `PoolKey`, `PoolId`), its fees per direction (LP, protocol, total) and a protocol fee column in the execution table |
 
 Each page uses the shared `client/src/sse/common/sseConnect.js` `EventSource`
 wrapper, and the browser reconnects on its own if the server restarts.
+
+The pages must be served over HTTP, from an origin the API allows by CORS
+(`src/main.ts`): VS Code's Live Server on port 5500, or WebStorm's built-in
+server on port 63342 (right-click a page → **Open in Browser**). Opened as
+`file://`, the browser blocks the ES module imports.
+
+#### With VS Code Live Server
+
+1. Install the **Live Server** extension (`ritwickdey.LiveServer`) from the
+   VS Code Extensions view.
+2. Start the API in a terminal: `pnpm start:local` (or `pnpm start:dev`).
+3. Open this repository's folder (the one with `package.json`) in VS Code,
+   so Live Server serves it as its root.
+4. Open one of the pages above, right-click in the editor and choose **Open
+   with Live Server**. It opens at
+   `http://127.0.0.1:5500/client/src/sse/<page>`, for example
+   http://127.0.0.1:5500/client/src/sse/ethers/uniswap-v3-dex-onchain-ethers-eth-usdc-spot-price.html.
+   Once Live Server is running (**Go Live** in the status bar), the other
+   pages open in another tab at their own path.
+5. The page shows **Connected!** and appends each event as it arrives. Live
+   Server reloads it whenever you save a file.
+
+If it doesn't connect, check the browser console:
+
+- **A CORS error** means the page's origin isn't allowed. Only port 5500
+  (`127.0.0.1` and `localhost`) is allowed, and Live Server picks another port
+  when 5500 is taken. Free port 5500, pin it with
+  `"liveServer.settings.port": 5500` in `.vscode/settings.json`, or add your
+  origin in `src/main.ts`.
+- **Connection refused** means the API isn't running on port 3000.
+- **404s for the page's modules** mean the opened folder isn't the repository
+  root: the path after `:5500/` must start with `client/`.
+
+The pages load their styles (Pico CSS) from the jsDelivr CDN. Offline they
+still work, unstyled.
+
+## Local mode: no network needed
+
+`pnpm start:local` runs the whole app with no external dependencies. It
+starts local stand-ins for every upstream (`local/`), then `pnpm start:dev`
+pointed at them:
+
+| Stand-in | Address | Serves |
+| --- | --- | --- |
+| Coinbase REST (`local/mock-coinbase.ts`) | `http://127.0.0.1:8081` | The Advanced Trade and Exchange routes the app calls: server time, the ETH-USDC product (a price that random-walks from 1667.13, changing on about 70% of polls), and both candle routes. Behind the candles is one trade tape: one-minute buckets whose volume grows with the time that passes (0.05 to 0.6 ETH a second) |
+| Ethereum JSON-RPC over WebSocket (`local/mock-chain.ts`) | `ws://127.0.0.1:8545` | Chain id 1, with the Uniswap V2 pair, V3 pool and V4 `PoolManager`/`StateView` at their mainnet addresses, hydrated from the pool state recorded in `src/ethers/__fixtures__/`. Every 2 s it mines a block of ABI-encoded logs, in a round of 9 (`MOCK_CHAIN_ROUND`): two swaps on each pool, then liquidity added to each. A swap trades 100 to 20,000 USDC either way: against the reserves on V2 (`Sync` then `Swap`, one transaction), at the pool's price after its fee on V3/V4. Liquidity: V2 `Sync` + `Mint`, V3 `Mint`, V4 `ModifyLiquidity` |
+
+The app runs unchanged: same code and startup checks (the stand-ins pass
+them), and the same SSE endpoints, curl scripts and thin clients. Only the
+upstream URLs differ. The launcher (`local/start-local.ts`) sets them in the
+app's environment, which takes precedence over `.env` / `.env.dev.local`. It
+also pins the pool addresses and settings to what the stand-ins serve and
+turns off `ETHERS_HTTP_RPC_URL` and the Coinbase API key, so nothing in a
+`.env` file can reach a real network. Ctrl-C stops the app and the
+stand-ins. (pnpm prints `ELIFECYCLE Command failed.` on any Ctrl-C, once per
+nested `pnpm` run. That's harmless.)
+
+Settings, read from the environment:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MOCK_COINBASE_PORT` | `8081` | Coinbase stand-in port |
+| `MOCK_RPC_PORT` | `8545` | Ethereum stand-in port |
+| `MOCK_EVENT_MS` | `2000` | How often the chain mines a block with an event. `0`: never, so only the start-up snapshots are served |
+| `MOCK_WRONG_PAIR_EVERY` | `0` | Answer every Nth Coinbase price poll with BTC-USDC, to see the app skip it (`Poll n failed: coinbase priced BTC/USDC, expected ETH/USDC`). `0`: never |
+
+For example, `MOCK_WRONG_PAIR_EVERY=5 MOCK_EVENT_MS=500 pnpm start:local`.
+
+To run the app some other way (e.g. `pnpm start:debug` or an IDE debugger),
+start only the stand-ins with `pnpm mock:upstreams`. It prints the
+environment variables to run the app with.
+
+Keep in mind:
+
+- **Prices are synthetic.** The three pools start from states recorded at
+  different blocks (V2 ≈ 1667, V3 ≈ 1657, V4 ≈ 1697 USDC), so spreads between
+  sources mean nothing. The quotes are still computed by the app's real
+  Uniswap math against the recorded tick data.
+- **Swaps stay inside the current tick-spacing bucket**, so the in-range
+  liquidity each `Swap` reports stays consistent with the recorded ticks, and
+  the V3/V4 price moves within about 0.1%. V3/V4 swap amounts are priced at
+  the pool's mid plus its fee, not simulated through the curve.
+- **Liquidity events don't change what the V3/V4 pools serve:** the stand-in
+  adds liquidity far out of range, so the price state and tick data stay as
+  recorded (the app still re-reads them, as it would on mainnet).
+- **Events the stand-in never emits:** V2/V3 `Burn`, `ProtocolFeeUpdated`,
+  reorgs and disconnects. `eth_call` ignores the block tag and answers with
+  the latest state. The unit tests cover those paths with in-memory fakes.
+
+`local/local-mode.spec.ts` runs `AppModule` against the stand-ins on free
+ports and reads events from every SSE endpoint (prices and volume), so
+`pnpm check` catches a stand-in that drifts from what the app calls.
 
 ## How it works
 
@@ -75,23 +191,36 @@ flowchart LR
         direction LR
         sdkA["CoinbaseSdkService<br/>(CBAdvancedTradeClient)"]
         sdkE["CoinbaseExchangeSdkService<br/>(CBExchangeClient)"]
-        svc["CoinbaseService<br/>SDK response → DTO"]
-        ctl["CoinbaseSseController<br/>one shared stream per topic"]
+        svc["CoinbaseService<br/>SDK response → PriceUpdate<br/>one shared stream per topic"]
+        ctl["CoinbaseSseController<br/>stream → MessageEvent"]
         sdkW["EthersSdkService<br/>(WebSocketProvider + V2 pair, V3 pool,<br/>V4 PoolManager + StateView Contracts)"]
-        esvc["EthersService<br/>reserves / slot0 / StateView → spot price + quotes"]
-        ectl["EthersSseController<br/>one shared push stream"]
+        esvc["EthersService<br/>reserves / slot0 / StateView → PriceUpdate<br/>one shared push stream per pool"]
+        ectl["EthersSseController<br/>stream → MessageEvent"]
+        vsvc["VolumeService (vwap)<br/>candles / Swap logs → VolumeTick"]
+        wsvc["VwapService (vwap)<br/>all volume → rolling VWAP (bigint)"]
+        vctl["VwapSseController<br/>stream → MessageEvent"]
+        vgw["VwapGateway<br/>topics → WebSocket messages"]
         sdkA --> svc
         sdkE --> svc
         svc --> ctl
         sdkW --> esvc --> ectl
+        svc --> vsvc
+        esvc --> vsvc --> vctl
+        vsvc --> wsvc --> vctl
+        vsvc --> vgw
+        wsvc --> vgw
     end
     cbA["api.coinbase.com"] --> sdkA
     cbE["api.exchange.coinbase.com"] --> sdkE
-    eth["Ethereum node (wss)<br/>Uniswap V2 Sync, V3 Swap/Mint/Burn,<br/>V4 PoolManager Swap/ModifyLiquidity by PoolId"] -- "eth_subscribe logs" --> sdkW
+    eth["Ethereum node (wss)<br/>Uniswap V2 Sync/Swap/Mint/Burn, V3 Swap/Mint/Burn,<br/>V4 PoolManager Swap/ModifyLiquidity by PoolId"] -- "eth_subscribe logs" --> sdkW
     ctl -- "text/event-stream" --> curl["curl scripts"]
     ctl -- "text/event-stream" --> html["HTML thin clients"]
     ectl -- "text/event-stream" --> curl
     ectl -- "text/event-stream" --> html
+    vctl -- "text/event-stream" --> curl
+    vgw -- "WebSocket (ws://…/vwap/ws)" --> wsclient["ws-client.mjs, browsers, services"]
+    svc -. "Observable&lt;PriceUpdate&gt;" .-> other["other services<br/>(e.g. an aggregator)"]
+    esvc -. "Observable&lt;PriceUpdate&gt;" .-> other
 ```
 
 Each upstream follows the same layers:
@@ -101,22 +230,31 @@ Each upstream follows the same layers:
    client, configured from env. It makes one call at startup to check the
    connection, so the app fails fast if Coinbase is unreachable.
 2. **Domain service** (`src/coinbase/coinbase.service.ts`): maps SDK responses
-   to the `TokenPrice` and `Candle` DTOs, wrapped as `Observable<MessageEvent>`s.
-3. **SSE controller** (`src/coinbase/coinbase.sse.controller.ts`): builds each
-   stream once with `sharedPollingSseStream` (`src/common/sse-utils.ts`):
+   to the `TokenPrice` and `Candle` DTOs, and owns one shared stream per
+   topic: `ethUsdcPrice$` (`PriceUpdate`s wrapping `TokenPrice`) and
+   `ethUsdCandles$`. Each is built once with `sharedPollingStream`
+   (`src/common/stream-utils.ts`):
 
    ```ts
    timer(0, 5000).pipe(
-     mergeMap((n) => fetch(n).pipe(catchError(() => EMPTY))), // a failed poll is skipped, not fatal
-     distinctUntilChanged(key),                                 // emit only on change
-     shareReplay({ bufferSize: 1, refCount: true }),            // one poll for every client
+     mergeMap((n) => defer(fetch).pipe(catchError(() => EMPTY))), // a failed poll is skipped, not fatal
+     distinctUntilChanged(key),                                    // emit only on change
+     shareReplay({ bufferSize: 1, refCount: true }),               // one poll for every consumer
    );
    ```
 
-   The tick count is the SSE event `id`. However many clients connect, Coinbase
-   sees one request per 5 seconds per feed. A client that connects mid-stream
-   gets the latest event immediately. Polling stops when the last client
-   disconnects.
+   However many consumers subscribe (SSE clients or other services),
+   Coinbase sees one request per 5 seconds per feed. A consumer that
+   subscribes mid-stream gets the latest value immediately. Polling stops
+   when the last consumer unsubscribes.
+
+   The price feed only ever reads `ETH-USDC`: `COINBASE_PRODUCT_ID` set to
+   anything else stops the app at startup, and a response whose base/quote
+   currencies are not ETH/USDC is logged and skipped like a failed poll.
+3. **SSE controller** (`src/coinbase/coinbase.sse.controller.ts`): serves each
+   of the service's streams with `sharedSseStream` (`src/common/sse-utils.ts`),
+   which only maps values to `MessageEvent`s. The SSE event `id` counts the
+   events sent (0, 1, 2…) and is the same for every client.
 
 ### On-chain spot price: a push stream
 
@@ -147,12 +285,16 @@ The ethers feed has no polling. It follows the same layers:
    at mid. The gas price is read once per block, asynchronously, in a
    `concatMap`, so updates keep their on-chain order. If a read fails, the
    last known price is used. The quotes themselves are in-memory bigint math.
-3. **SSE controller** (`src/ethers/ethers.sse.controller.ts`): builds the
-   stream once with `sharedEventSseStream`. `retry` with backoff resubscribes
-   after a disconnect, and the fresh snapshot fills the gap. Then come
-   `distinctUntilChanged(reserve0/reserve1)` (a liquidity change moves the quotes even at the same price) and
+3. **Shared stream** (`EthersService.ethUsdcV2Price$`): built once with
+   `sharedEventStream` (`src/common/stream-utils.ts`). `retry` with backoff
+   resubscribes after a disconnect, and the fresh snapshot fills the gap.
+   Then come `distinctUntilChanged(reserve0/reserve1)` (a liquidity change
+   moves the quotes even at the same price) and
    `shareReplay({ bufferSize: 1, refCount: true })`, which give one
-   `eth_subscribe` for all clients, removed when the last one leaves.
+   `eth_subscribe` for all consumers, removed when the last one leaves. Each
+   value is a `PriceUpdate` wrapping the `SpotPriceWithQuotes`.
+4. **SSE controller** (`src/ethers/ethers.sse.controller.ts`): serves each of
+   the service's streams with `sharedSseStream`, like the Coinbase one.
 
 ### Uniswap V3: concentrated liquidity, simulated tick by tick
 
@@ -187,8 +329,8 @@ WebSocket and the same `EthersService`, against the USDC/WETH 0.05% pool
    Tick state is loaded on demand: the bitmap words around the price in
    parallel, then any word or tick a quote reports missing (`MissingTickData`),
    pinned to the update's block and cached until the next `Mint`/`Burn`.
-3. **SSE controller**: `sharedEventSseStream` keyed on `sqrtPriceX96`,
-   `liquidity` and the liquidity range ticks.
+3. **Shared stream** (`EthersService.ethUsdcV3Price$`): `sharedEventStream`
+   keyed on `sqrtPriceX96`, `liquidity` and the liquidity range ticks.
 
 ### Uniswap V4: one PoolManager, pools by PoolId
 
@@ -263,6 +405,246 @@ and the article
 [SSE, GraphQL and Ethereum with NestJS and a thin client](https://hellalabs.dev/sse-graphql-ethereum-nestjs-thinclient/).
 [`CLAUDE.md`](./CLAUDE.md) records the conventions for adding a feed.
 
+## One price shape for every source
+
+Every price feed emits a `PriceUpdate` (`src/common/dto/price-update.ts`).
+Its top-level fields mean the same thing whatever the source, and `detail`
+holds the source's own DTO:
+
+| Field | Meaning |
+| --- | --- |
+| `source` | `coinbase`, `uniswap-v2`, `uniswap-v3` or `uniswap-v4` |
+| `pair`, `baseToken`, `quoteToken` | always `ETH/USDC`, `ETH`, `USDC`. WETH (V2/V3) is reported as `ETH`; `detail.baseToken` keeps `WETH` |
+| `price` | USDC per ETH, a decimal string. Coinbase: the last trade. Uniswap: the pool's mid, before fees |
+| `timestamp` | ISO-8601 time the app read the price |
+| `blockNumber` | the block the price is from; `null` for Coinbase |
+| `detail` | `TokenPrice`, `SpotPriceWithQuotes`, `V3SpotPriceWithQuotes` or `V4SpotPriceWithQuotes` |
+
+Every `PriceUpdate` is built by `toEthUsdcPriceUpdate`
+(`src/common/price-utils.ts`), which throws on any pair but ETH (or WETH) /
+USDC. Before that, each source checks at startup that it reads ETH/USDC: the
+V2 pair and V3 pool must hold USDC/WETH on chain, the V4 `PoolKey` must be
+native ETH/USDC, and `COINBASE_PRODUCT_ID` must be `ETH-USDC`.
+
+`CoinbaseService` and `EthersService` own the shared streams and are exported
+by their modules; the SSE controllers are just one consumer. Another
+service can import `CoinbaseModule` and `EthersModule`, inject both services
+and merge the streams into one, tagged by `source`, without extra polls or
+subscriptions:
+
+```ts
+@Injectable()
+export class EthUsdcPriceFeeds {
+  readonly all$: Observable<PriceUpdate>;
+
+  constructor(coinbase: CoinbaseService, ethers: EthersService) {
+    this.all$ = merge(
+      coinbase.ethUsdcPrice$,
+      ethers.ethUsdcV2Price$,
+      ethers.ethUsdcV3Price$,
+      ethers.ethUsdcV4Price$,
+    );
+  }
+}
+```
+
+`src/price-feeds.spec.ts` runs exactly that against the real modules.
+
+## VWAP: trade volume per source
+
+The `vwap` module (`src/vwap/`) streams the ETH/USDC volume traded on each
+price source: the weights of a volume-weighted average price. Over any set
+of ticks from one or more sources:
+
+```text
+VWAP = Σ quoteVolume / Σ baseVolume        (USDC / ETH)
+```
+
+That's every trade's price weighted by the **ETH** it traded, the textbook
+VWAP (`vwap()` in `src/vwap/volume-math.ts`). Each tick carries both sides
+of its trades: `baseVolume` (ETH) is the weight, the denominator, and
+`quoteVolume` (USDC) is price × weight, the numerator. Weighting prices by
+USDC volume instead would compute a different average, biased toward the
+higher prices; `volume-math.spec.ts` shows the two apart.
+
+`VolumeService` (`src/vwap/volume.service.ts`) builds one stream per source:
+
+| Source | Volume per tick | Ticks with volume 0 |
+| --- | --- | --- |
+| Coinbase | The growth of each ETH-USDC one-minute candle's `volume` between polls, every 5 s. Candles come from the Advanced Trade API (`GET /api/v3/brokerage/market/products/ETH-USDC/candles`), as it lists ETH-USDC; the Exchange API candle feed above is ETH-USD. `quoteVolume` is estimated as the ETH volume × the candle's close (`estimated: true`) | none: a tick only when volume traded |
+| Uniswap V2 | Each pair `Swap`: USDC `amount0In + amount0Out` and WETH `amount1In + amount1Out` (as the Uniswap subgraph counts it; a normal swap has one of each) | each `Mint` and `Burn` |
+| Uniswap V3 | Each pool `Swap`: `abs(amount0)` USDC and `abs(amount1)` WETH. In the USDC/WETH pool, **USDC is token0** | each `Mint` and `Burn` |
+| Uniswap V4 | Each `PoolManager` `Swap` of the pool: `abs(amount1)` USDC and `abs(amount0)` ETH. In the ETH/USDC pool, native ETH is currency0, so **USDC is currency1** | each `ModifyLiquidity` and `ProtocolFeeUpdated` |
+
+Which amount is USDC comes from each pool's token order, which the app
+checks at startup, not from a fixed `amount0`/`amount1`. Uniswap amounts are
+exact, read from the log; the input side includes the swap fee, as a trade's
+notional does.
+
+V2 volume is read from `Swap` rather than `Sync`. `Sync` carries the
+reserves after any change (a swap, a mint, a burn) but no amounts. Its swap's
+amounts would have to be matched from the `Swap` log that follows it in the
+same transaction. `Swap` has them all, and `Mint`/`Burn` mark the liquidity
+changes.
+
+The on-chain swaps come from `EthersService` (`v2PoolEvents()`,
+`v3PoolEvents()`, `v4PoolEvents()`): the same decoded logs, over the same
+WebSocket, as the price streams. ethers shares one `eth_subscribe` per event
+between the two.
+
+A volume stream differs from a price stream in three ways:
+
+- **Nothing is replayed.** Volume is an increment: a consumer, or an SSE
+  client, gets only the volume traded after it subscribed.
+- **Nothing is deduplicated.** Two identical swaps are two trades.
+- **Counting starts at subscription.** Coinbase's first poll is a baseline:
+  volume already in a candle then is not counted. After a WebSocket
+  disconnect the on-chain streams resubscribe with backoff, and swaps mined in
+  between are missed (there is no snapshot of volume to refill them).
+
+Each stream is shared by all its consumers, like the price streams, and
+runs only while someone subscribes. `VwapModule` exports `VolumeService` for
+services that compute a VWAP (e.g. over a window, or across sources).
+
+An event from `./scripts/vwap/sse-volume-curl.sh uniswap-v3` (one trade of
+10.27 WETH for 17,024.93 USDC):
+
+```text
+id: 0
+data: {"source":"uniswap-v3","pair":"ETH/USDC","event":"Swap","baseVolume":"10.269885103169268500","quoteVolume":"17024.934355","price":"1657.753147","estimated":false,"blockNumber":26531514,"transactionHash":"0x…","logIndex":0,"candleStart":null,"timestamp":"2026-12-04T10:22:16.401Z"}
+```
+
+Volumes are decimal strings with every digit of the token (18 for ETH, 6 for
+USDC), so they convert back to raw units exactly. `price` is the average
+price the tick's volume traded at (`null` for volume 0).
+
+## Rolling VWAP: one composite price
+
+`VwapService` (`src/vwap/vwap.service.ts`) merges the four volume streams
+into one time-bounded window and emits the composite ETH/USDC price of the
+trades in it:
+
+```text
+VWAP = Σ quoteVolume / Σ baseVolume   over every source's trades seen in the last VWAP_WINDOW_SECONDS
+```
+
+Each trade weighs by the ETH it traded, whichever venue it was on, so a
+source with more volume moves the composite more. The prices are those the
+trades executed at, carried by the volume ticks: on-chain, the swap's own
+amounts; on Coinbase, the candle's close. The pools' mid prices from the
+price streams aren't used, because a mid isn't a price anyone traded at.
+
+**The price is a bigint.** `VwapService.ethUsdcVwap$` emits `RollingVwap`s
+(`src/vwap/rolling-vwap.ts`), where `price` is raw USDC per 1 ETH:
+10⁻⁶ USDC units, USDC's own precision, rounded down. For example,
+`1667123456n` is 1667.123456 USDC. The volumes are bigints too: `baseVolume`
+in wei and `quoteVolume` in 10⁻⁶ USDC. Sums are kept exact, overall and per
+source, as trades enter and leave: no floating point anywhere. JSON has no
+bigint, so the SSE endpoint sends them as exact decimal strings
+(`toRollingVwapDto`).
+
+The stream emits:
+
+| `trigger` | When | `tick` |
+| --- | --- | --- |
+| `start` | on subscribe: the window starts empty (`price: null`) | `null` |
+| `tick` | a volume tick arrives from any source, after it is added: the VWAP **appended to that trade tick**. A zero-volume tick (a liquidity event) leaves the price unchanged | the `VolumeTick` |
+| `expiry` | the oldest trade leaves the window with no new tick to update it, so the value is never older than the window says | `null` |
+
+The window:
+
+- **Trades are timed when the app sees them.** A trade seen at `t` counts
+  until `t + VWAP_WINDOW_SECONDS`, excluded. The time isn't the block time:
+  the app doesn't read block timestamps, and Coinbase volume has none.
+- **`windowComplete` is `false` until the stream has run for a whole
+  window.** The window starts empty when the first consumer subscribes, and
+  until then holds less than `VWAP_WINDOW_SECONDS` of trades. Volume is only
+  counted from subscription (see above), so there is no history to backfill.
+- **`sources`** gives each source's part: its volume, trade count and own
+  VWAP. The composite always lies between the lowest and highest of them.
+- **It is shared like a price.** One window, one subscription to each
+  source's volume for all consumers, and a late consumer gets the latest
+  value at once. The window is dropped when the last consumer leaves.
+- **Coinbase's USDC volume is an estimate** (ETH volume × candle close), and
+  it is part of the composite.
+
+`VWAP_WINDOW_SECONDS` (default `300`, 1 to 86,400) sets the window. Another
+service can import `VwapModule` and use `VwapService.ethUsdcVwap$` directly,
+with the bigints.
+
+An event from `./scripts/vwap/sse-vwap-curl.sh` (local mode, a 30 s window;
+the appended `tick` is trimmed). The composite, 1670.243590, is 53,919.03
+USDC over 32.28 ETH, between the sources' own 1652.89 and 1697.40:
+
+```text
+id: 11
+data: {"pair":"ETH/USDC","price":"1670.243590","baseVolume":"32.282136253064636967","quoteVolume":"53919.031159","trades":8,"sources":{"coinbase":{"price":"1667.596546","baseVolume":"4.961387190000000000","quoteVolume":"8273.592144","trades":3},"uniswap-v2":{"price":"1652.886606","baseVolume":"6.230406282557224943","quoteVolume":"10298.155095","trades":1},"uniswap-v3":{"price":"1655.388605","baseVolume":"10.745762656597278209","quoteVolume":"17788.413054","trades":2},"uniswap-v4":{"price":"1697.398121","baseVolume":"10.344580123910133815","quoteVolume":"17558.870866","trades":2}},"windowSeconds":30,"windowStart":"2026-12-04T11:50:58.619Z","windowEnd":"2026-12-04T11:51:28.619Z","windowComplete":false,"trigger":"tick","tick":{"source":"coinbase","event":"Candle",…}}
+```
+
+### Over WebSocket
+
+`VwapGateway` (`src/vwap/vwap.gateway.ts`) serves the same streams over a
+plain WebSocket at `ws://127.0.0.1:3000/vwap/ws`, on the app's HTTP port. It
+uses Nest's `ws` adapter (`@nestjs/platform-ws`), so any WebSocket client
+works: no Socket.IO client needed. Over one connection a client subscribes
+to any number of topics, and can unsubscribe without disconnecting:
+
+| Topic | Messages | Like |
+| --- | --- | --- |
+| `vwap` | `{"event":"vwap","data":RollingVwapDto}`, the latest at once, then every update | `GET /vwap/sse/eth-usdc-vwap/` |
+| `volume/coinbase`, `volume/uniswap-v2`, `volume/uniswap-v3`, `volume/uniswap-v4` | `{"event":"volume","data":VolumeTick}`, from the time of subscription | `GET /vwap/sse/{source}/eth-usdc-volume/` |
+
+Messages are JSON, `{"event": …, "data": …}` both ways:
+
+| Client sends | Server answers |
+| --- | --- |
+| `{"event":"subscribe","data":{"topic":"vwap"}}` | `{"event":"subscribed","data":{"topic":"vwap"}}`, then the topic's messages. Subscribing to a topic again only repeats the ack |
+| `{"event":"unsubscribe","data":{"topic":"vwap"}}` | `{"event":"unsubscribed","data":{"topic":"vwap"}}`; the topic's messages stop |
+| a subscribe or unsubscribe without a known topic | `{"event":"error","data":{"message":…,"topics":[…]}}`, listing the topics |
+
+The ack always comes before the topic's first message. Anything else (not
+JSON, or another `event`) is ignored by Nest's `ws` adapter, with no answer.
+Closing the connection ends all of its subscriptions.
+
+The topics are the services' shared streams, so SSE clients, WebSocket
+clients and other services share one window and one upstream subscription
+per source: the same events, at the same times, on both transports.
+
+A session with `./scripts/vwap/ws-client.mjs vwap volume/uniswap-v3` (local
+mode, VWAP data trimmed):
+
+```text
+Received message: {"event":"subscribed","data":{"topic":"vwap"}}
+Received message: {"event":"vwap","data":{"pair":"ETH/USDC","price":null,"trades":0,…,"trigger":"start","tick":null}}
+Received message: {"event":"subscribed","data":{"topic":"volume/uniswap-v3"}}
+Received message: {"event":"vwap","data":{"pair":"ETH/USDC","price":"1657.411867","trades":1,…,"trigger":"tick","tick":{"source":"uniswap-v3","event":"Swap",…}}}
+Received message: {"event":"volume","data":{"source":"uniswap-v3","pair":"ETH/USDC","event":"Swap","baseVolume":"8.037406896697046109","quoteVolume":"13321.293578","price":"1657.411867",…}}
+```
+
+From a browser:
+
+```js
+const ws = new WebSocket('ws://127.0.0.1:3000/vwap/ws');
+ws.onopen = () => ws.send(JSON.stringify({ event: 'subscribe', data: { topic: 'vwap' } }));
+ws.onmessage = ({ data }) => {
+  const { event, data: vwap } = JSON.parse(data);
+  if (event === 'vwap') console.log(vwap.price, vwap.trades);
+};
+```
+
+- **Origins:** browsers don't apply CORS to WebSockets, so the gateway
+  checks the handshake's `Origin` itself. It accepts the thin clients'
+  origins (`ALLOWED_ORIGINS` in `src/app.setup.ts`, the same list as CORS),
+  and clients that send no `Origin` (scripts and services, not browsers).
+  Any other origin gets a 401.
+- **Reconnecting is up to the client.** Unlike `EventSource`, a WebSocket
+  doesn't reconnect on its own: after a drop, reconnect and subscribe again.
+  The server doesn't ping idle connections either.
+- **The app must be set up with the `ws` adapter.** `setupApp()`
+  (`src/app.setup.ts`) does it, with CORS, in `main.ts` and in the tests.
+  An app created without it falls back to Nest's Socket.IO adapter, which
+  isn't installed, and exits at startup.
+
 ## Candle freshness: why the candle feed sends `start`/`end`
 
 The Exchange API's candles endpoint is behind Cloudflare and returns
@@ -326,110 +708,73 @@ Set in the environment, or in `.env.dev.local` / `.env` (both gitignored).
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `3000` | HTTP port |
-| `COINBASE_PRODUCT_ID` | `ETH-USDC` | Price feed product |
+| `COINBASE_PRODUCT_ID` | `ETH-USDC` | Price feed product. It can only be `ETH-USDC`: any other value stops the app at startup |
 | `COINBASE_CANDLE_PRODUCT_ID` | `ETH-USD` | Candle feed product |
 | `COINBASE_CANDLE_GRANULARITY` | `60` | Candle width in seconds: `60`, `300`, `900`, `3600`, `21600` or `86400`. Any other value stops the app at startup |
-| `COINBASE_API_BASE_URL` | `https://api.coinbase.com` | Advanced Trade API URL (the e2e tests point it at WireMock) |
-| `COINBASE_EXCHANGE_API_BASE_URL` | `https://api.exchange.coinbase.com` | Exchange API URL (the e2e tests point it at WireMock) |
+| `COINBASE_API_BASE_URL` | `https://api.coinbase.com` | Advanced Trade API URL |
+| `COINBASE_EXCHANGE_API_BASE_URL` | `https://api.exchange.coinbase.com` | Exchange API URL |
 | `COINBASE_API_KEY` / `COINBASE_API_SECRET` | unset | Optional CDP API key. Only authenticated Advanced Trade endpoints need it, and the current feeds don't use them |
-| `ETHERS_WS_RPC_URL` | `wss://ethereum-rpc.publicnode.com` | Ethereum mainnet WebSocket JSON-RPC URL (`ws://`/`wss://`). It may embed a provider key; only its host is logged. The e2e tests point it at anvil |
+| `ETHERS_WS_RPC_URL` | `wss://ethereum-rpc.publicnode.com` | Ethereum mainnet WebSocket JSON-RPC URL (`ws://`/`wss://`). It may embed a provider key; only its host is logged. |
 | `ETHERS_PAIR_ADDRESS` | `0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc` | Uniswap V2 pair to watch. It must hold USDC (token0) and WETH (token1), or the app stops at startup |
-| `ETHERS_HTTP_RPC_URL` | (unset) | Optional HTTP JSON-RPC URL on the same chain. When set, reads (`eth_call`, `eth_blockNumber`, `eth_gasPrice`) go over HTTP: one request per call, a 10 s timeout, the chain id checked at boot. Subscriptions stay on the WebSocket. Only its host is logged. The chaos e2e tests point it at WireMock |
+| `ETHERS_HTTP_RPC_URL` | (unset) | Optional HTTP JSON-RPC URL on the same chain. When set, reads (`eth_call`, `eth_blockNumber`, `eth_gasPrice`) go over HTTP: one request per call, a 10 s timeout, the chain id checked at boot. Subscriptions stay on the WebSocket. Only its host is logged. |
 | `ETHERS_V3_POOL_ADDRESS` | `0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640` | Uniswap V3 pool to watch (default: USDC/WETH 0.05%). It must hold USDC (token0) and WETH (token1), or the app stops at startup. Its fee tier and tick spacing are read from the pool |
-| `ETHERS_V4_POOL_MANAGER_ADDRESS` | `0x000000000004444c5dc75cB358380D2e3dE08A90` | Uniswap V4 singleton `PoolManager` whose events are watched. The e2e tests point it at a mock |
+| `ETHERS_V4_POOL_MANAGER_ADDRESS` | `0x000000000004444c5dc75cB358380D2e3dE08A90` | Uniswap V4 singleton `PoolManager` whose events are watched. |
 | `ETHERS_V4_STATE_VIEW_ADDRESS` | `0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227` | Uniswap V4 `StateView` lens for reads. It must read the `PoolManager` above, or the app stops at startup |
 | `ETHERS_V4_POOL_FEE` | `500` | V4 `PoolKey.fee` (hundredths of a bip). A dynamic fee (`0x800000`) stops the app at startup |
 | `ETHERS_V4_POOL_TICK_SPACING` | `10` | V4 `PoolKey.tickSpacing` |
 | `ETHERS_V4_POOL_HOOKS` | `0x0000000000000000000000000000000000000000` | V4 `PoolKey.hooks`. A hook with swap permissions stops the app at startup. The `PoolKey`'s `PoolId` must be initialized |
+| `VWAP_WINDOW_SECONDS` | `300` | Length of the rolling VWAP window, in whole seconds from 1 to 86,400. Any other value stops the app at startup |
 
-The endpoint paths contain `eth-usdc`/`eth-usd`, but they serve whichever
-product is configured.
+The price feeds always serve ETH/USDC. The candle feed's path says
+`eth-usd`, but it serves whichever `COINBASE_CANDLE_PRODUCT_ID` is configured.
 
 ## Development
 
 | Command | What it does |
 | --- | --- |
-| `pnpm check` | lint, then unit tests, then build. Stops at the first failure |
-| `pnpm start:dev` | run in watch mode |
-| `pnpm lint` | ESLint with `--fix` |
-| `npx tsc --noEmit -p tsconfig.json` | typecheck `src/` **and** `test/` (`nest build` only checks `src/`) |
-| `pnpm test` | unit tests |
-| `pnpm test:e2e` | e2e tests (Docker must be running) |
+| `pnpm check` | lint, typecheck, unit tests, then build. Stops at the first failure |
+| `pnpm start:local` | run in watch mode against the local stand-ins (see [Local mode](#local-mode-no-network-needed)) |
+| `pnpm start:dev` | run in watch mode against the real upstreams |
+| `pnpm mock:upstreams` | run only the local stand-ins, and print the env to run the app with |
+| `pnpm lint` | ESLint with `--fix`, over `src/` and `local/` |
+| `pnpm typecheck` | typecheck `src/` and `local/`, including specs (`nest build` skips `*.spec.ts`) |
+| `pnpm test` | the tests in `src/` and `local/` |
 
 ### Tests
 
-- **Unit** (`src/**/*.spec.ts`): the controller and service with the SDKs
+- **Unit** (`src/**/*.spec.ts`): the controllers and services with the SDKs
   stubbed, using Jest fake timers. They cover DTO mapping, change detection,
   skipped failures, the shared poll, config, and the candle window.
-- **E2E** (`test/*.e2e-spec.ts`): the full `AppModule` against a real HTTP
-  server. A [WireMock](https://wiremock.org) container, started with
-  [`@hellaweb3/wiremock-testcontainers-nodejs`](https://hellalabs.dev/wiremock-testcontainers-nodejs/),
-  stands in for both Coinbase APIs:
-  - Recorded Coinbase responses live in `test/__mocks__/wiremock/`.
-  - Tests add higher-priority stubs at runtime (WireMock scenarios for ordered
-    responses) to simulate price changes, a forming candle, 503s and empty
-    responses.
-  - They verify the app's upstream calls through WireMock's request journal.
-  - They read real `text/event-stream` frames over HTTP.
-
-  WireMock can't serve WebSocket subscriptions, so for the on-chain feed an
-  [anvil](https://getfoundry.sh/anvil/) node, started with
-  [`@hellaweb3/foundryanvil-testcontainers-nodejs`](https://hellalabs.dev/foundryanvil-testcontainers-nodejs/),
-  stands in for the RPC node:
-  - The tests deploy `test/contracts/MockUniswapV2Pair.sol` (the real pair's
-    `token0`/`token1`/`getReserves`/`Sync` surface) with recorded mainnet
-    reserves, and `test/contracts/MockUniswapV3Pool.sol` (the real pool's
-    `slot0`/`liquidity`/`tickBitmap`/`ticks` and `Swap`/`Mint`/`Burn`) with the
-    recorded mainnet price state and initialized ticks. The V3 e2e test checks
-    the $10 buy against mainnet QuoterV2's answer at that block.
-  - For V4, `test/contracts/MockUniswapV4PoolManager.sol` holds pools by
-    `PoolId` and emits the real `Swap`/`ModifyLiquidity`/`ProtocolFeeUpdated`
-    signatures, and `MockUniswapV4StateView.sol` reads it with the real lens's
-    signatures. The default pool is initialized at the recorded mainnet state;
-    the V4 e2e test also swaps another pool in the same `PoolManager` to check
-    that the `PoolId` filter keeps its logs out, and checks the $10 buy against
-    mainnet V4Quoter.
-  - Each `setReserves` transaction mines a real `Sync` log to the app's
-    `eth_subscribe`.
-  - A local TCP proxy (`test/support/tcp-proxy.ts`) cuts the WebSocket to test
-    reconnects.
-  - Every spec that boots `AppModule` starts anvil too.
-  - The compiled artifacts are committed. After changing a contract, run
-    `./scripts/ethers/build-mock-pair.sh` (needs Foundry).
-
-  **Chaos tests** (`test/ethers-chaos.e2e-spec.ts`) put fault-injecting
-  proxies in front of anvil, all on one Docker network, following
-  [On-chain chaos engineering with WireMock and anvil](https://hellalabs.dev/on-chain-chaos-engineering-ethereum-wiremock-anvil/):
-
-  ```text
-                  ┌──HTTP reads──▶ WireMock /rpc ──proxy──┐
-    app (Nest) ───┤                                       ├──▶ anvil:8545
-                  └──WebSocket───▶ Toxiproxy :8666 ──tcp──┘
-  ```
-
-  WireMock proxies HTTP only, so the app's reads go through it
-  (`ETHERS_HTTP_RPC_URL`) and Toxiproxy carries the WebSocket. Every response
-  is real anvil data until a test injects a fault for one JSON-RPC method or
-  contract function (matched by its `eth_call` selector), or a toxic on the
-  live socket:
-
-  | Fault | Injected by | Expected behavior |
-  | --- | --- | --- |
-  | HTTP 503 on `eth_gasPrice` | WireMock `status: 503` | the update is pushed with the last known gas price; one attempt, no retry |
-  | Connection reset mid-response on the `getReserves` snapshot | WireMock `CONNECTION_RESET_BY_PEER`, `MALFORMED_RESPONSE_CHUNK` (once) | the stream retries with backoff and recovers |
-  | Empty response / truncated JSON on V3 tick reads after a `Mint` | WireMock `EMPTY_RESPONSE`, a cut-off JSON body | that update is skipped; the stream keeps going |
-  | 1.5 s latency on `eth_blockNumber` | WireMock `fixedDelayMilliseconds` on the proxied response | pushed `Sync`s aren't held up; the late snapshot can't roll the price back |
-  | 429 that clears after one retry on `getReserves` | WireMock scenario (`Started` → `recovered`) | ethers retries it; one snapshot, no stream-level retry |
-  | WebSocket cut mid-frame / reset while a `Sync` is in flight | Toxiproxy `limit_data`, `reset_peer` | the SDK reconnects; a fresh snapshot fills the gap |
-  | 1.5 s latency on the WebSocket | Toxiproxy `latency` | events arrive late, in order, with no reconnect |
-
-  [`failure-state.md`](./failure-state.md) records the bugs the e2e suite found
-  and how they were fixed.
+- **Services without SSE** (`coinbase.service.spec.ts`,
+  `ethers.service.spec.ts`): each stream consumed directly, its
+  `PriceUpdate` shape, the ETH/USDC checks, and one upstream shared between an
+  SSE client and another consumer.
+- **Aggregate** (`src/price-feeds.spec.ts`): a service outside the price
+  modules merges all four feeds through Nest DI.
+- **VWAP** (`src/vwap/*.spec.ts`): the volume math (which side is USDC per
+  pool, V2 in + out, the VWAP formula, Coinbase candle deltas), and
+  `VolumeService` per source with the SDKs faked: volume-0 ticks, no
+  deduplication or replay, shared listeners, reconnects, and the SSE
+  endpoint. The rolling VWAP: the window's exact bigint sums against a
+  recount over thousands of trades, its boundary, expiry emissions,
+  `windowComplete`, and `VwapService` across all four sources (sharing,
+  replay, config).
+- **WebSocket** (`src/vwap/vwap.gateway.spec.ts`): the gateway with fake
+  sockets: acks before data, topics per client, unsubscribe, errors, closed
+  sockets, cleanup on disconnect, and the origin check.
+- **Local mode** (`local/local-mode.spec.ts`): the whole app against the
+  stand-ins over real sockets on free ports, reading every SSE endpoint and
+  the WebSocket gateway (topics, origins, paths), plus
+  the launcher's environment and the stand-ins' options.
+- `src/ethers/__fixtures__/fake-ethers-sdk.ts` is the in-memory
+  `EthersSdkService` (recorded mainnet pool state) the ethers specs share. It
+  is excluded from the build.
 
 ### CI
 
-`.github/workflows/ci.yml` runs install (`--frozen-lockfile`), lint, unit
-tests, e2e tests and build on every push and pull request. The pnpm version
+`.github/workflows/ci.yml` runs install (`--frozen-lockfile`), lint, the tests
+(including local mode, which needs no network) and build on every push and
+pull request. The pnpm version
 comes from `packageManager` in `package.json`. To upgrade pnpm, bump that field,
 run `pnpm install`, and commit the lockfile in the same commit.
 
@@ -437,14 +782,22 @@ run `pnpm install`, and commit the lockfile in the same commit.
 
 ```text
 src/
+  app.setup.ts                      setupApp: CORS and the WebSocket adapter; allowed origins
   sdk/sdk.common.ts                 SdkServiceBase lifecycle and status (shared)
-  common/message-utils.ts           buildMessageEvent: DTO → SSE MessageEvent
-  common/sse-utils.ts               sharedPollingSseStream, sharedEventSseStream
+  common/dto/price-update.ts        PriceUpdate: the shape every price feed emits
+  common/price-utils.ts             toEthUsdcPriceUpdate: source DTO → PriceUpdate, ETH/USDC check
+  common/stream-utils.ts            sharedPollingStream, sharedEventStream (no SSE)
+  common/sse-utils.ts               sharedSseStream: stream → SSE MessageEvents
+  common/message-utils.ts           toMessageEvent: DTO → SSE MessageEvent
   coinbasesdk/                      Advanced Trade API client module
   coinbaseexchangesdk/              Exchange API client module (CandleTuple, CandleWindow)
-  coinbase/                         domain service, SSE controller, DTOs, module
+  coinbase/                         domain service (shared streams), SSE controller, DTOs, module
   etherssdk/                        ethers WebSocket provider + Uniswap V2 pair + V3 pool + V4 PoolManager/StateView (reconnects)
-  ethers/                           spot price domain service, SSE controller, DTOs, module,
+  vwap/                             VolumeService (trade volume per source), volume-math.ts (VWAP,
+                                    candle deltas), rolling-vwap.ts (the window, the rollingVwap
+                                    operator), VwapService (the composite VWAP), SSE controller,
+                                    VwapGateway (WebSocket), DTOs, module
+  ethers/                           spot price domain service (shared streams), SSE controller, DTOs, module,
                                     execution-quotes.ts (shared quote builder, V2 math),
                                     uniswap-v3-math.ts (TickMath, SqrtPriceMath, SwapMath, swap loop),
                                     uniswap-v4-math.ts (PoolId, hooks, fees, V4 SwapMath and swap loop)
@@ -453,23 +806,18 @@ client/
   src/sse/coinbase/                 thin client pages and their scripts
   src/sse/ethers/                   on-chain V2, V3 and V4 pages and their scripts
   util/utils.js                     per-feed link builders
+local/
+  start-local.ts                    pnpm start:local: the stand-ins, then pnpm start:dev pointed at them
+  mock-upstreams.ts                 starts both stand-ins; localAppEnv; pnpm mock:upstreams
+  mock-coinbase.ts                  Coinbase REST stand-in
+  mock-chain.ts                     Ethereum JSON-RPC (WebSocket) stand-in
+  local-mode.spec.ts                the app against the stand-ins
 scripts/coinbase/                   curl SSE clients
-scripts/ethers/                     curl SSE clients, mock pair/pool build script
-test/
-  coinbase.e2e-spec.ts              price feed e2e
-  coinbase-candles.e2e-spec.ts      candle feed e2e
-  ethers.e2e-spec.ts                on-chain V2 spot price e2e (anvil)
-  ethers-v3.e2e-spec.ts             on-chain V3 price, range and quotes e2e (anvil)
-  ethers-v4.e2e-spec.ts             on-chain V4 price, fees, range and quotes e2e (anvil, mock PoolManager + StateView)
-  ethers-chaos.e2e-spec.ts          RPC fault injection: WireMock (HTTP) + Toxiproxy (WebSocket) in front of anvil
-  support/                          WireMock + stub helpers, anvil + mock pair helpers, TCP proxy, SSE frame reader,
-                                    rpc-faults.ts (WireMock JSON-RPC faults), ws-faults.ts (Toxiproxy toxics)
-  contracts/                        MockUniswapV2Pair.sol, MockUniswapV3Pool.sol,
-                                    MockUniswapV4PoolManager.sol, MockUniswapV4StateView.sol
-  artifacts/                        their compiled ABI + bytecode
-  __mocks__/wiremock/               recorded Coinbase responses
+scripts/ethers/                     curl SSE clients
+scripts/vwap/                       curl SSE clients for the volume streams (source as argument) and the VWAP;
+                                    ws-client.mjs, a WebSocket client (topics as arguments)
 ```
 
 ## License
 
-UNLICENSED, private.
+[MIT](./LICENSE).

@@ -4,10 +4,13 @@ import { App } from 'supertest/types';
 import { firstValueFrom, take, toArray } from 'rxjs';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
 import { AppModule } from '../src/app.module';
-import CoinbaseSseController, {
-  PRICE_POLL_INTERVAL_MS,
-} from '../src/coinbase/coinbase.sse.controller';
-import { TokenPrice } from '../src/coinbase/dto/token-price';
+import { setupApp } from '../src/app.setup';
+import { PRICE_POLL_INTERVAL_MS } from '../src/coinbase/coinbase.service';
+import CoinbaseSseController from '../src/coinbase/coinbase.sse.controller';
+import {
+  CoinbasePriceUpdate,
+  TokenPrice,
+} from '../src/coinbase/dto/token-price';
 import {
   addStubs,
   ethUsdcPollReturns,
@@ -28,7 +31,7 @@ const SSE_PATH = '/coinbase/sse/eth-usdc-price/';
  * `buildMessageEvent` emits Nest's SSE shape `{ type, id, data, retry }`,
  * typed as the DOM `MessageEvent` (which has no `id`). Read the tick id here.
  */
-const idOf = (event: MessageEvent<TokenPrice>): number =>
+const idOf = (event: MessageEvent<CoinbasePriceUpdate>): number =>
   (event as unknown as { id: number }).id;
 
 /** The `TokenPrice` the app should map the recorded product response to. */
@@ -60,6 +63,7 @@ describe('Coinbase API (e2e)', () => {
       imports: [AppModule],
     }).compile();
     app = moduleFixture.createNestApplication();
+    setupApp(app); // as main.ts: CORS and the WebSocket adapter
     await app.init();
     sse = app.get(CoinbaseSseController);
   });
@@ -87,7 +91,16 @@ describe('Coinbase API (e2e)', () => {
     const event = await firstValueFrom(sse.ethUsdcPrice());
 
     expect(event).toMatchObject({ type: 'message', id: 0, retry: 0 });
-    expect(event.data).toMatchObject(RECORDED_TOKEN_PRICE);
+    expect(event.data).toMatchObject({
+      source: 'coinbase',
+      pair: 'ETH/USDC',
+      baseToken: 'ETH',
+      quoteToken: 'USDC',
+      price: RECORDED_ETH_USDC.price,
+      timestamp: event.data.detail.timestamp,
+      blockNumber: null,
+    });
+    expect(event.data.detail).toMatchObject(RECORDED_TOKEN_PRICE);
     expect(new Date(event.data.timestamp).toString()).not.toBe('Invalid Date');
     expect(await wiremock.countRequests(ethUsdcPolls)).toBe(1);
   });
@@ -97,7 +110,10 @@ describe('Coinbase API (e2e)', () => {
 
     expect(contentType).toContain('text/event-stream');
     expect(frames[0].id).toBe('0');
-    expect(JSON.parse(frames[0].data)).toMatchObject(RECORDED_TOKEN_PRICE);
+    expect(JSON.parse(frames[0].data)).toMatchObject({
+      source: 'coinbase',
+      detail: RECORDED_TOKEN_PRICE,
+    });
   });
 
   it('shares one Coinbase poll between concurrent HTTP clients', async () => {
@@ -121,7 +137,7 @@ describe('Coinbase API (e2e)', () => {
 
       const event = await firstValueFrom(sse.ethUsdcPrice());
 
-      expect(idOf(event)).toBe(1); // tick 0 failed, tick 1 recovered
+      expect(idOf(event)).toBe(0); // poll 1 failed and sent nothing; ids count events
       expect(event.data.price).toBe('1700.00');
       expect(await wiremock.countRequests(ethUsdcPolls)).toBe(2);
     },
@@ -147,7 +163,7 @@ describe('Coinbase API (e2e)', () => {
 
       expect(events.map((e) => [idOf(e), e.data.price])).toEqual([
         [0, '1650.00'],
-        [2, '1651.25'], // tick 1 repeated 1650.00 and was suppressed
+        [1, '1651.25'], // poll 2 repeated 1650.00 and was suppressed
       ]);
       expect(await wiremock.countRequests(ethUsdcPolls)).toBe(3);
     },

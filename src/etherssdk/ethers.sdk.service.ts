@@ -26,6 +26,9 @@ export const UNISWAP_V2_PAIR_ABI = [
   'function token1() view returns (address)',
   'function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)',
   'event Sync(uint112 reserve0, uint112 reserve1)',
+  'event Swap(address indexed sender, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, address indexed to)',
+  'event Mint(address indexed sender, uint256 amount0, uint256 amount1)',
+  'event Burn(address indexed sender, uint256 amount0, uint256 amount1, address indexed to)',
 ] as const;
 
 /**
@@ -124,7 +127,30 @@ export interface V3PriceState {
   liquidity: bigint;
 }
 
-export type SwapListener = (state: V3PriceState, log: PoolLog) => void;
+/**
+ * What a swap moved, as the pool's balance deltas in raw units: positive
+ * into the pool, negative out of it (V3), or the swapper's side of it (V4).
+ */
+export interface SwapAmounts {
+  amount0: bigint;
+  amount1: bigint;
+}
+
+/** A V3 `Swap`: the pool's price state after it, and the amounts it moved. */
+export type SwapListener = (
+  swap: V3PriceState & SwapAmounts,
+  log: PoolLog,
+) => void;
+
+/** A V2 `Swap`: the raw amounts of each token sent in and out. */
+export interface V2SwapAmounts {
+  amount0In: bigint;
+  amount1In: bigint;
+  amount0Out: bigint;
+  amount1Out: bigint;
+}
+
+export type V2SwapListener = (swap: V2SwapAmounts, log: PoolLog) => void;
 
 /** A `Mint` or `Burn`: in-range liquidity or initialized ticks changed. */
 export type LiquidityChangeListener = (
@@ -142,7 +168,7 @@ export interface V4PriceState extends V3PriceState {
 
 /** A V4 `Swap` of the configured pool: the new price state, and the fee it paid. */
 export type V4SwapListener = (
-  state: V3PriceState & { swapFee: number },
+  state: V3PriceState & SwapAmounts & { swapFee: number },
   log: PoolLog,
 ) => void;
 
@@ -456,6 +482,44 @@ export class EthersSdkService
     await this.unlisten(listener);
   }
 
+  /**
+   * Calls `listener` with the amounts of every V2 pair `Swap`.
+   * @see https://docs.uniswap.org/contracts/v2/reference/smart-contracts/pair#swap-1
+   */
+  async onV2Swap(listener: V2SwapListener): Promise<void> {
+    await this.listen(listener, 'pair', 'Swap', (...args) =>
+      listener(
+        {
+          amount0In: args[1] as bigint,
+          amount1In: args[2] as bigint,
+          amount0Out: args[3] as bigint,
+          amount1Out: args[4] as bigint,
+        },
+        logOf(args),
+      ),
+    );
+  }
+
+  /** Removes a V2 `Swap` listener. A no-op while disconnected. */
+  async offV2Swap(listener: V2SwapListener): Promise<void> {
+    await this.unlisten(listener);
+  }
+
+  /** Calls `listener` on every V2 pair `Mint` and `Burn` (liquidity added or removed). */
+  async onV2LiquidityChange(listener: LiquidityChangeListener): Promise<void> {
+    await this.listen(listener, 'pair', 'Mint', (...args) =>
+      listener('Mint', logOf(args)),
+    );
+    await this.listen(listener, 'pair', 'Burn', (...args) =>
+      listener('Burn', logOf(args)),
+    );
+  }
+
+  /** Removes a V2 `Mint`/`Burn` listener. A no-op while disconnected. */
+  async offV2LiquidityChange(listener: LiquidityChangeListener): Promise<void> {
+    await this.unlisten(listener);
+  }
+
   /** How many `Sync` listeners the current connection has. */
   async syncListenerCount(): Promise<number> {
     return this.isConnected() ? this.pair.listenerCount('Sync') : 0;
@@ -469,6 +533,8 @@ export class EthersSdkService
     await this.listen(listener, 'pool', 'Swap', (...args) =>
       listener(
         {
+          amount0: args[2] as bigint,
+          amount1: args[3] as bigint,
           sqrtPriceX96: args[4] as bigint,
           liquidity: args[5] as bigint,
           tick: Number(args[6]),
@@ -516,6 +582,8 @@ export class EthersSdkService
     await this.listenV4(listener, 'Swap', (args, log) =>
       listener(
         {
+          amount0: args.amount0 as bigint,
+          amount1: args.amount1 as bigint,
           sqrtPriceX96: args.sqrtPriceX96 as bigint,
           liquidity: args.liquidity as bigint,
           tick: Number(args.tick),

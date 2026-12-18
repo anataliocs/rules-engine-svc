@@ -4,16 +4,18 @@ import { App } from 'supertest/types';
 import { firstValueFrom, Subscription } from 'rxjs';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
 import { AppModule } from '../src/app.module';
+import { setupApp } from '../src/app.setup';
 import {
   EthersSdkService,
   RECONNECT_BASE_DELAY_MS,
 } from '../src/etherssdk/ethers.sdk.service';
-import { V3SpotPriceWithQuotes } from '../src/ethers/dto/v3-spot-price';
-import { USDC_WETH } from '../src/ethers/ethers.service';
-import { SWAP_GAS_UNITS, TICKET_SIZES } from '../src/ethers/execution-quotes';
-import EthersSseController, {
+import { UniswapV3PriceUpdate } from '../src/ethers/dto/price-updates';
+import {
   SPOT_PRICE_RETRY_BASE_MS,
-} from '../src/ethers/ethers.sse.controller';
+  USDC_WETH,
+} from '../src/ethers/ethers.service';
+import { SWAP_GAS_UNITS, TICKET_SIZES } from '../src/ethers/execution-quotes';
+import EthersSseController from '../src/ethers/ethers.sse.controller';
 import { getSqrtRatioAtTick } from '../src/ethers/uniswap-v3-math';
 import {
   startCoinbaseWiremock,
@@ -99,7 +101,9 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
     const moduleFixture = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
-    return moduleFixture.createNestApplication<INestApplication<App>>();
+    const app = moduleFixture.createNestApplication<INestApplication<App>>();
+    setupApp(app); // as main.ts: CORS and the WebSocket adapter
+    return app;
   }
 
   describe('with the app booted', () => {
@@ -110,8 +114,8 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
     const held: Subscription[] = [];
 
     /** Subscribes to the stream for the rest of the test, collecting events. */
-    function collect(): MessageEvent<V3SpotPriceWithQuotes>[] {
-      const events: MessageEvent<V3SpotPriceWithQuotes>[] = [];
+    function collect(): MessageEvent<UniswapV3PriceUpdate>[] {
+      const events: MessageEvent<UniswapV3PriceUpdate>[] = [];
       held.push(sse.ethUsdcV3Price().subscribe((e) => events.push(e)));
       return events;
     }
@@ -153,7 +157,16 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
       const event = await firstValueFrom(sse.ethUsdcV3Price());
 
       expect(event).toMatchObject({ type: 'message', id: 0, retry: 0 });
+      // The PriceUpdate every feed shares; the venue's own DTO is `detail`.
       expect(event.data).toMatchObject({
+        source: 'uniswap-v3',
+        pair: 'ETH/USDC',
+        baseToken: 'ETH',
+        quoteToken: 'USDC',
+        price: event.data.detail.price,
+        blockNumber: block,
+      });
+      expect(event.data.detail).toMatchObject({
         pool,
         baseToken: 'WETH',
         quoteToken: 'USDC',
@@ -170,13 +183,15 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
         logIndex: null,
         lpFeeBps: 5,
       });
-      const { price, tickRange } = event.data;
+      const { price, tickRange } = event.data.detail;
       expect(Number(tickRange.priceLow)).toBeLessThan(Number(price));
       expect(Number(price)).toBeLessThan(Number(tickRange.priceHigh));
     });
 
     it('quotes each ticket size from tick state read over RPC, matching mainnet QuoterV2', async () => {
-      const { data } = await firstValueFrom(sse.ethUsdcV3Price());
+      const {
+        data: { detail: data },
+      } = await firstValueFrom(sse.ethUsdcV3Price());
 
       // eth_gasPrice from anvil, not a hard-coded value.
       expect(BigInt(data.gas.gasPriceWei)).toBeGreaterThan(0n);
@@ -209,7 +224,7 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
       await v3Swap(anvil, pool, UP_TWO_RANGES);
       await waitFor(() => events.length === 3);
 
-      expect(events[1].data).toMatchObject({
+      expect(events[1].data.detail).toMatchObject({
         source: 'Swap',
         sqrtPriceX96: NUDGED.sqrtPriceX96.toString(),
         tick: RECORDED_V3.tick,
@@ -217,14 +232,14 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
         transactionHash: receipt.transactionHash,
         logIndex: 0,
       });
-      expect(events[2].data).toMatchObject({
+      expect(events[2].data.detail).toMatchObject({
         tick: 202215,
         tickRange: { tickLower: 202210, tickUpper: 202220 },
         liquidityRange: { tickLower: 202210, tickUpper: 202220 },
       });
       // A higher tick is a cheaper ETH.
-      expect(Number(events[2].data.price)).toBeLessThan(
-        Number(events[1].data.price),
+      expect(Number(events[2].data.detail.price)).toBeLessThan(
+        Number(events[1].data.detail.price),
       );
     });
 
@@ -241,7 +256,7 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
       );
       await waitFor(() => events.length === 2);
 
-      expect(events[1].data).toMatchObject({
+      expect(events[1].data.detail).toMatchObject({
         source: 'Mint',
         blockNumber: Number(receipt.blockNumber),
         transactionHash: receipt.transactionHash,
@@ -249,10 +264,11 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
         sqrtPriceX96: RECORDED_V3.sqrtPriceX96.toString(),
       });
       // Twice the liquidity: a $1000 buy moves the price about half as much.
-      const impact = (e: MessageEvent<V3SpotPriceWithQuotes>) =>
+      const impact = (e: MessageEvent<UniswapV3PriceUpdate>) =>
         Number(
-          e.data.quotes.find((q) => q.side === 'buy' && q.notional === '1000')!
-            .priceImpactBps,
+          e.data.detail.quotes.find(
+            (q) => q.side === 'buy' && q.notional === '1000',
+          )!.priceImpactBps,
         );
       expect(impact(events[1])).toBeLessThan(impact(events[0]));
     });
@@ -262,7 +278,9 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
 
       expect(contentType).toContain('text/event-stream');
       expect(frames[0].id).toBe('0');
-      expect(JSON.parse(frames[0].data)).toMatchObject({
+      expect(
+        (JSON.parse(frames[0].data) as UniswapV3PriceUpdate).detail,
+      ).toMatchObject({
         sqrtPriceX96: RECORDED_V3.sqrtPriceX96.toString(),
         source: 'slot0',
       });
@@ -280,7 +298,7 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
         await v3Swap(anvil, pool, NUDGED);
 
         await waitFor(() => events.length === 2);
-        expect(events[1].data).toMatchObject({
+        expect(events[1].data.detail).toMatchObject({
           source: 'slot0',
           sqrtPriceX96: NUDGED.sqrtPriceX96.toString(),
         });
@@ -288,7 +306,10 @@ describe('Ethers Uniswap V3 spot price and execution quotes (e2e)', () => {
         await waitFor(async () => (await sdk.swapListenerCount()) === 1);
         await v3Swap(anvil, pool, UP_TWO_RANGES);
         await waitFor(() => events.length === 3);
-        expect(events[2].data).toMatchObject({ source: 'Swap', tick: 202215 });
+        expect(events[2].data.detail).toMatchObject({
+          source: 'Swap',
+          tick: 202215,
+        });
       },
       RECOVERY_MS * 3,
     );
