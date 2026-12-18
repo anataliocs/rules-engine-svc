@@ -27,7 +27,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Lint
+      # eslint.config.mjs includes eslint-plugin-sonarjs (recommended rules).
+      - name: Lint (ESLint + SonarJS)
         run: pnpm exec eslint "{src,apps,libs,local}/**/*.ts"
 
       - name: Test

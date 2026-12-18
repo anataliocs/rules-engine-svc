@@ -121,7 +121,7 @@ export async function startMockCoinbase({
   };
 
   const server: Server = createServer((req, res) => {
-    const { pathname, searchParams } = new URL(req.url ?? '/', 'http://x');
+    const { pathname, searchParams } = new URL(req.url ?? '/', 'https://x'); // base only to parse the path;
     const now = Math.floor(Date.now() / 1000);
 
     if (pathname === '/api/v3/brokerage/time') {

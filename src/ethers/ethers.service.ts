@@ -8,6 +8,7 @@ import {
   from,
   map,
   Observable,
+  Subscriber,
 } from 'rxjs';
 import { toEthUsdcPriceUpdate } from '../common/price-utils';
 import { sharedEventStream } from '../common/stream-utils';
@@ -239,6 +240,18 @@ type ChainPosition = { blockNumber: number; logIndex: number | null };
 function isAfter(a: ChainPosition, b: ChainPosition): boolean {
   if (a.blockNumber !== b.blockNumber) return a.blockNumber > b.blockNumber;
   return (a.logIndex ?? Infinity) > (b.logIndex ?? Infinity);
+}
+
+/** Passes a value on to `subscriber` only if it is newer on chain than the last one passed. */
+function newerOnly<T extends ChainPosition>(
+  subscriber: Subscriber<T>,
+): (value: T) => void {
+  let last: T | undefined;
+  return (value) => {
+    if (last && !isAfter(value, last)) return;
+    last = value;
+    subscriber.next(value);
+  };
 }
 
 /** A V3 pool state at an on-chain position, before it is mapped to the DTO. */
@@ -597,12 +610,7 @@ export class EthersService implements OnModuleInit {
   /** Snapshot, then one `SpotPrice` per newer `Sync` log. */
   private spotPrices(): Observable<SpotPrice> {
     return new Observable<SpotPrice>((subscriber) => {
-      let last: SpotPrice | undefined;
-      const emit = (price: SpotPrice) => {
-        if (last && !isAfter(price, last)) return;
-        last = price;
-        subscriber.next(price);
-      };
+      const emit = newerOnly(subscriber);
 
       const onSync: SyncListener = (reserve0, reserve1, log) => {
         try {
@@ -797,12 +805,7 @@ export class EthersService implements OnModuleInit {
   /** `slot0()` snapshot, then one `V3Update` per newer `Swap`, `Mint` or `Burn`. */
   private v3Updates(cache: TickCache): Observable<V3Update> {
     return new Observable<V3Update>((subscriber) => {
-      let last: V3Update | undefined;
-      const emit = (update: V3Update) => {
-        if (last && !isAfter(update, last)) return;
-        last = update;
-        subscriber.next(update);
-      };
+      const emit = newerOnly(subscriber);
 
       const onSwap: SwapListener = (swap, log) =>
         emit({
@@ -975,12 +978,7 @@ export class EthersService implements OnModuleInit {
   /** `StateView` snapshot, then one `V4Update` per newer `Swap` or pool change. */
   private v4Updates(cache: TickCache): Observable<V4Update> {
     return new Observable<V4Update>((subscriber) => {
-      let last: V4Update | undefined;
-      const emit = (update: V4Update) => {
-        if (last && !isAfter(update, last)) return;
-        last = update;
-        subscriber.next(update);
-      };
+      const emit = newerOnly(subscriber);
       const resnapshot = (
         source: 'ModifyLiquidity' | 'ProtocolFeeUpdated',
         log: PoolLog,

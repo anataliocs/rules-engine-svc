@@ -27,16 +27,14 @@
  */
 import { AbiCoder, getAddress, keccak256 } from 'ethers';
 import {
+  crossTick,
   getAmount0Delta,
   getAmount1Delta,
   getNextSqrtPriceFromInput,
-  getSqrtRatioAtTick,
   MAX_SQRT_RATIO,
-  MAX_TICK,
   MIN_SQRT_RATIO,
-  MIN_TICK,
-  MissingTickData,
-  nextInitializedTickWithinOneWord,
+  nextSwapTick,
+  sqrtPriceTarget,
   TickData,
 } from './uniswap-v3-math';
 
@@ -233,6 +231,20 @@ export function computeSwapStepV4(
 }
 
 /**
+ * The protocol's part of a step's fee (`Pool.swap`): all of it when there is
+ * no LP fee, else `protocolFee` of the step's whole input.
+ */
+function protocolFeeOfStep(
+  step: { amountIn: bigint; feeAmount: bigint },
+  protocolFee: number,
+  swapFee: number,
+): bigint {
+  if (protocolFee === 0) return 0n;
+  if (swapFee === protocolFee) return step.feeAmount;
+  return ((step.amountIn + step.feeAmount) * BigInt(protocolFee)) / PIPS;
+}
+
+/**
  * Simulates `Pool.swap` for an exact input, step by step across initialized
  * ticks, against in-memory tick state, with the default price limit (like
  * `V4Quoter`). Throws `MissingTickData` when it walks past what `ticks`
@@ -267,23 +279,14 @@ export function swapExactInputV4(
   let ticksCrossed = 0;
   let { sqrtPriceX96: sqrtP, tick, liquidity } = pool;
 
-  for (let steps = 0; remaining > 0n && sqrtP !== limit; steps++) {
-    if (steps === MAX_SWAP_STEPS) throw new Error('Swap needs too many steps');
-    const found = nextInitializedTickWithinOneWord(
-      ticks,
-      tick,
-      pool.tickSpacing,
-      zeroForOne,
-    );
-    const next = Math.min(Math.max(found.next, MIN_TICK), MAX_TICK);
-    const sqrtNext = getSqrtRatioAtTick(next);
-    // SwapMath.getSqrtPriceTarget
-    const target = (zeroForOne ? sqrtNext < limit : sqrtNext > limit)
-      ? limit
-      : sqrtNext;
+  let steps = 0;
+  while (remaining > 0n && sqrtP !== limit) {
+    if (steps++ === MAX_SWAP_STEPS)
+      throw new Error('Swap needs too many steps');
+    const to = nextSwapTick(ticks, tick, pool.tickSpacing, zeroForOne);
     const step = computeSwapStepV4(
       sqrtP,
-      target,
+      sqrtPriceTarget(zeroForOne, to.sqrtNext, limit),
       liquidity,
       remaining,
       swapFee,
@@ -292,23 +295,11 @@ export function swapExactInputV4(
     remaining -= step.amountIn + step.feeAmount;
     amountOut += step.amountOut;
     feeAmount += step.feeAmount;
-    if (protocolFee > 0) {
-      protocolFeeAmount +=
-        swapFee === protocolFee
-          ? step.feeAmount // no LP fee: the whole fee is the protocol's
-          : ((step.amountIn + step.feeAmount) * BigInt(protocolFee)) / PIPS;
-    }
+    protocolFeeAmount += protocolFeeOfStep(step, protocolFee, swapFee);
 
-    if (sqrtP === sqrtNext) {
-      if (found.initialized) {
-        const net = ticks.liquidityNet.get(next);
-        if (net === undefined) throw new MissingTickData({ tick: next });
-        liquidity += zeroForOne ? -net : net;
-        if (liquidity < 0n)
-          throw new Error(`Negative liquidity at tick ${next}`);
-        ticksCrossed++;
-      }
-      tick = zeroForOne ? next - 1 : next;
+    if (sqrtP === to.sqrtNext) {
+      ({ tick, liquidity } = crossTick(ticks, to, zeroForOne, liquidity));
+      if (to.initialized) ticksCrossed++;
     }
     // Otherwise the input ran out inside this step: the loop ends.
   }

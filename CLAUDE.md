@@ -13,10 +13,10 @@ hydrated via `StateView`. All carry execution quotes per ticket size.
 ## Commands
 
 ```shell
-pnpm check          # lint → unit tests → build (stops at the first failure)
+pnpm check          # lint (ESLint + SonarJS) → typecheck → unit tests → build (stops at the first failure)
 pnpm start:dev      # watch mode, http://127.0.0.1:3000
 pnpm build          # nest build
-pnpm lint           # eslint --fix
+pnpm lint           # eslint --fix (incl. eslint-plugin-sonarjs recommended; CI runs the same config)
 npx tsc --noEmit -p tsconfig.json   # typecheck src + test
 pnpm test           # unit tests (src/**/*.spec.ts), fake timers, no network
 pnpm test:e2e       # e2e (test/*.e2e-spec.ts) – Docker must be running
@@ -292,6 +292,8 @@ skipped failures, and the shared poll.
   logs don't carry `lpFee`/`protocolFee`; they come from the last `StateView`
   read (re-read on `ProtocolFeeUpdated`). A `ModifyLiquidity` with
   `liquidityDelta` 0 is a fee collection: ignore it.
+- `EthersSdkService` opens its socket in `onModuleInit`, not the constructor
+  (SonarJS `no-async-constructor`), so it may be shut down never having opened one.
 - ethers v6 `WebSocketProvider` doesn't reconnect (its `onclose` is
   commented out). A dropped socket silently stops subscriptions, and pending
   requests never settle. `EthersSdkService` handles this. Don't swap it for a

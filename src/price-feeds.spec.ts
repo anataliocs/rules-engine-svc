@@ -18,6 +18,8 @@ import {
 import { EthersModule } from './ethers/ethers.module';
 import { EthersService } from './ethers/ethers.service';
 
+const byText = (a: string, b: string) => a.localeCompare(b);
+
 type EthUsdcPriceUpdate =
   | CoinbasePriceUpdate
   | UniswapV2PriceUpdate
@@ -107,7 +109,7 @@ describe('Price feeds consumed in aggregate', () => {
     await jest.advanceTimersByTimeAsync(0);
     const updates = await latest;
 
-    expect(updates.map((u) => u.source).sort()).toEqual([
+    expect(updates.map((u) => u.source).sort(byText)).toEqual([
       'coinbase',
       'uniswap-v2',
       'uniswap-v3',
@@ -126,8 +128,10 @@ describe('Price feeds consumed in aggregate', () => {
     const bySource = Object.fromEntries(updates.map((u) => [u.source, u]));
     expect(bySource['coinbase'].blockNumber).toBeNull();
     expect(bySource['uniswap-v2'].blockNumber).toBe(BLOCK);
-    expect(updates.map(origin).sort()).toEqual(
-      ['ETH-USDC', sdk.pairAddress, sdk.v3PoolAddress, sdk.v4Pool.id].sort(),
+    expect(updates.map(origin).sort(byText)).toEqual(
+      ['ETH-USDC', sdk.pairAddress, sdk.v3PoolAddress, sdk.v4Pool.id].sort(
+        byText,
+      ),
     );
   });
 });

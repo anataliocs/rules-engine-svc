@@ -294,7 +294,7 @@ export class EthersSdkService
   private stateView: Contract;
   private network?: Network;
   /** Settles when the current socket's provider has detected its network. */
-  private opening: Promise<void>;
+  private opening?: Promise<void>;
 
   /** Contract event handlers registered per listener (`onSync`, `onSwap`, ...). */
   private readonly registrations = new Map<object, Registration[]>();
@@ -316,7 +316,6 @@ export class EthersSdkService
     this.v4StateViewAddress = options.v4StateViewAddress;
     this.v4Pool = options.v4Pool;
     this.rpcHost = new URL(options.wsRpcUrl).host;
-    this.opening = this.open();
   }
 
   /**
@@ -644,6 +643,7 @@ export class EthersSdkService
   }
 
   async onModuleInit() {
+    this.opening = this.open();
     await this.opening;
     if (this.options.httpRpcUrl) await this.openHttp(this.options.httpRpcUrl);
     const reads = this.options.httpRpcUrl
@@ -660,7 +660,8 @@ export class EthersSdkService
     this.disconnected();
     this.registrations.clear();
     this.http?.provider.destroy();
-    await this._rpcServer.destroy();
+    // Undefined when shut down before onModuleInit opened the socket.
+    await this._rpcServer?.destroy();
     this.logger.log(`Closing Ethers SDK WebSocket provider: ${_signal}`);
   }
 

@@ -1,4 +1,4 @@
-import { ReplaySubject, Subject } from 'rxjs';
+import { Observable, ReplaySubject, Subject } from 'rxjs';
 import { WebSocket } from 'ws';
 import { isAllowedOrigin } from '../app.setup';
 import { PRICE_SOURCES, PriceSource } from '../common/dto/price-update';
@@ -54,14 +54,28 @@ describe('VwapGateway', () => {
   /** The VWAP stream: replays its latest value, as `VwapService`'s does. */
   let vwap$: ReplaySubject<RollingVwap>;
   let volume$: Record<PriceSource, Subject<VolumeTick>>;
+  /** Live subscriptions to each source's volume stream. */
+  let volumeSubscribers: Map<PriceSource, number>;
+
+  /** `volume$[source]`, counting its live subscriptions. */
+  const countedVolume$ = (source: PriceSource) =>
+    new Observable<VolumeTick>((subscriber) => {
+      volumeSubscribers.set(source, (volumeSubscribers.get(source) ?? 0) + 1);
+      const inner = volume$[source].subscribe(subscriber);
+      return () => {
+        volumeSubscribers.set(source, volumeSubscribers.get(source)! - 1);
+        inner.unsubscribe();
+      };
+    });
 
   beforeEach(() => {
+    volumeSubscribers = new Map();
     vwap$ = new ReplaySubject(1);
     volume$ = Object.fromEntries(
       PRICE_SOURCES.map((s) => [s, new Subject<VolumeTick>()]),
     ) as Record<PriceSource, Subject<VolumeTick>>;
     gateway = new VwapGateway(
-      { volume$: (s: PriceSource) => volume$[s] } as unknown as VolumeService,
+      { volume$: countedVolume$ } as unknown as VolumeService,
       { ethUsdcVwap$: vwap$ } as unknown as VwapService,
     );
   });
@@ -129,7 +143,7 @@ describe('VwapGateway', () => {
       'volume', // once, not twice
       'vwap',
     ]);
-    expect(volume$.coinbase.observers).toHaveLength(1);
+    expect(volumeSubscribers.get('coinbase')).toBe(1);
   });
 
   it('stops a topic on unsubscribe, and keeps the others', () => {

@@ -221,14 +221,64 @@ export function nextInitializedTickWithinOneWord(
   const bit = 1n << BigInt(bitPos);
   const masked = lte ? word & (bit - 1n + bit) : word & ~(bit - 1n);
   const initialized = masked !== 0n;
-  const offset = lte
-    ? initialized
-      ? msb(masked) - bitPos
-      : -bitPos
-    : initialized
-      ? lsb(masked) - bitPos
-      : 255 - bitPos;
+  let offset: number;
+  if (lte) offset = initialized ? msb(masked) - bitPos : -bitPos;
+  else offset = initialized ? lsb(masked) - bitPos : 255 - bitPos;
   return { next: (compressed + offset) * tickSpacing, initialized };
+}
+
+/**
+ * Where a swap step from `tick` heads: the next initialized tick within one
+ * bitmap word (or the word's edge), clamped to the tick range, and its price.
+ * Throws `MissingTickData` if the word isn't loaded.
+ */
+export function nextSwapTick(
+  ticks: TickData,
+  tick: number,
+  tickSpacing: number,
+  zeroForOne: boolean,
+): { next: number; initialized: boolean; sqrtNext: bigint } {
+  const found = nextInitializedTickWithinOneWord(
+    ticks,
+    tick,
+    tickSpacing,
+    zeroForOne,
+  );
+  const next = Math.min(Math.max(found.next, MIN_TICK), MAX_TICK);
+  return {
+    next,
+    initialized: found.initialized,
+    sqrtNext: getSqrtRatioAtTick(next),
+  };
+}
+
+/** `SwapMath.getSqrtPriceTarget`: the next tick's price, capped at the price limit. */
+export function sqrtPriceTarget(
+  zeroForOne: boolean,
+  sqrtNext: bigint,
+  limit: bigint,
+): bigint {
+  const pastLimit = zeroForOne ? sqrtNext < limit : sqrtNext > limit;
+  return pastLimit ? limit : sqrtNext;
+}
+
+/**
+ * The pool's tick and liquidity after a swap step reached `next`, crossing it
+ * when it's initialized. Throws `MissingTickData` for an unloaded tick.
+ */
+export function crossTick(
+  ticks: TickData,
+  { next, initialized }: { next: number; initialized: boolean },
+  zeroForOne: boolean,
+  liquidity: bigint,
+): { tick: number; liquidity: bigint } {
+  if (initialized) {
+    const net = ticks.liquidityNet.get(next);
+    if (net === undefined) throw new MissingTickData({ tick: next });
+    liquidity += zeroForOne ? -net : net;
+    if (liquidity < 0n) throw new Error(`Negative liquidity at tick ${next}`);
+  }
+  return { tick: zeroForOne ? next - 1 : next, liquidity };
 }
 
 /**
@@ -258,22 +308,14 @@ export function swapExactInput(
   let ticksCrossed = 0;
   let { sqrtPriceX96: sqrtP, tick, liquidity } = pool;
 
-  for (let steps = 0; remaining > 0n && sqrtP !== limit; steps++) {
-    if (steps === MAX_SWAP_STEPS) throw new Error('Swap needs too many steps');
-    const found = nextInitializedTickWithinOneWord(
-      ticks,
-      tick,
-      pool.tickSpacing,
-      zeroForOne,
-    );
-    const next = Math.min(Math.max(found.next, MIN_TICK), MAX_TICK);
-    const sqrtNext = getSqrtRatioAtTick(next);
-    const target = (zeroForOne ? sqrtNext < limit : sqrtNext > limit)
-      ? limit
-      : sqrtNext;
+  let steps = 0;
+  while (remaining > 0n && sqrtP !== limit) {
+    if (steps++ === MAX_SWAP_STEPS)
+      throw new Error('Swap needs too many steps');
+    const to = nextSwapTick(ticks, tick, pool.tickSpacing, zeroForOne);
     const step = computeSwapStep(
       sqrtP,
-      target,
+      sqrtPriceTarget(zeroForOne, to.sqrtNext, limit),
       liquidity,
       remaining,
       pool.feePips,
@@ -283,16 +325,9 @@ export function swapExactInput(
     amountOut += step.amountOut;
     feeAmount += step.feeAmount;
 
-    if (sqrtP === sqrtNext) {
-      if (found.initialized) {
-        const net = ticks.liquidityNet.get(next);
-        if (net === undefined) throw new MissingTickData({ tick: next });
-        liquidity += zeroForOne ? -net : net;
-        if (liquidity < 0n)
-          throw new Error(`Negative liquidity at tick ${next}`);
-        ticksCrossed++;
-      }
-      tick = zeroForOne ? next - 1 : next;
+    if (sqrtP === to.sqrtNext) {
+      ({ tick, liquidity } = crossTick(ticks, to, zeroForOne, liquidity));
+      if (to.initialized) ticksCrossed++;
     }
     // Otherwise the input ran out inside this step: the loop ends.
   }

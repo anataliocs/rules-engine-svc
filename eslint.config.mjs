@@ -1,5 +1,6 @@
 // @ts-check
 import eslint from '@eslint/js';
+import sonarjs from 'eslint-plugin-sonarjs';
 import eslintPluginPrettierRecommended from 'eslint-plugin-prettier/recommended';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
@@ -10,6 +11,7 @@ export default tseslint.config(
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,
+  sonarjs.configs.recommended,
   eslintPluginPrettierRecommended,
   {
     languageOptions: {
@@ -34,6 +36,8 @@ export default tseslint.config(
       '@typescript-eslint/no-floating-promises': 'warn',
       '@typescript-eslint/no-unsafe-argument': 'warn',
       'prettier/prettier': 'error',
+      // TODOs are tracked on purpose; don't fail the build on them.
+      'sonarjs/todo-tag': 'off',
     },
   },
 );

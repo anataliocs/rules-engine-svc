@@ -112,8 +112,10 @@ describe('RollingVwapWindow', () => {
       const parts = Object.values(v.sources)
         .map((s) => s.price)
         .filter((x): x is bigint => x !== null);
-      expect(v.price! >= parts.reduce((a, b) => (a < b ? a : b))).toBe(true);
-      expect(v.price! <= parts.reduce((a, b) => (a > b ? a : b))).toBe(true);
+      const [first, ...rest] = parts;
+      const min = rest.reduce((a, b) => (a < b ? a : b), first);
+      const max = rest.reduce((a, b) => (a > b ? a : b), first);
+      expect(v.price! >= min && v.price! <= max).toBe(true);
 
       if (i % 250 === 0) {
         // The running sums match a sum over the trades still in the window.

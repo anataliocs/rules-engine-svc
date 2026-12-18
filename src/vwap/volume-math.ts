@@ -119,15 +119,16 @@ export function volumeFields(
   { base, quote }: RawVolume,
   price?: bigint,
 ): Pick<VolumeTick, 'baseVolume' | 'quoteVolume' | 'price'> {
+  let formatted: string | null = null;
+  if (base !== 0n)
+    formatted =
+      price === undefined
+        ? formatPrice(quote, USDC, base, ETH)
+        : fromRaw(price, USDC);
   return {
     baseVolume: fromRaw(base, ETH),
     quoteVolume: fromRaw(quote, USDC),
-    price:
-      base === 0n
-        ? null
-        : price !== undefined
-          ? fromRaw(price, USDC)
-          : formatPrice(quote, USDC, base, ETH),
+    price: formatted,
   };
 }
 
