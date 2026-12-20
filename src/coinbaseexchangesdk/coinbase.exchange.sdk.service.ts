@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { CBExchangeClient } from 'coinbase-api';
+
 import { CONFIG_OPTIONS, SdkService, SdkServiceBase } from '../sdk/sdk.common';
 import * as coinbaseExchangeSdkConfig from './coinbaseExchangeSdkConfig';
 

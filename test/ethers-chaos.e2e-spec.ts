@@ -1,21 +1,22 @@
-import { Test } from '@nestjs/testing';
-import { INestApplication } from '@nestjs/common';
-import { App } from 'supertest/types';
-import { Subscription } from 'rxjs';
-import { Network, StartedNetwork } from 'testcontainers';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { Subscription } from 'rxjs';
+import { App } from 'supertest/types';
+import { Network, StartedNetwork } from 'testcontainers';
+
 import { AppModule } from '../src/app.module';
 import { setupApp } from '../src/app.setup';
-import {
-  EthersSdkService,
-  RECONNECT_BASE_DELAY_MS,
-} from '../src/etherssdk/ethers.sdk.service';
 import {
   UniswapV2PriceUpdate,
   UniswapV3PriceUpdate,
 } from '../src/ethers/dto/price-updates';
 import { SPOT_PRICE_RETRY_BASE_MS } from '../src/ethers/ethers.service';
 import EthersSseController from '../src/ethers/ethers.sse.controller';
+import {
+  EthersSdkService,
+  RECONNECT_BASE_DELAY_MS,
+} from '../src/etherssdk/ethers.sdk.service';
 import {
   startCoinbaseWiremock,
   useCoinbaseWiremock,
@@ -25,6 +26,7 @@ import {
   deployMockV3Pool,
   deployMockV4,
   EthersAnvil,
+  MockV4,
   RECORDED_PRICE,
   RECORDED_V3,
   sendSetReserves,
@@ -35,7 +37,6 @@ import {
   v3Mint,
   v3Swap,
   weth,
-  MockV4,
 } from './support/ethers-anvil';
 import {
   addStubs,
@@ -98,7 +99,7 @@ async function waitFor(
   const deadline = Date.now() + timeoutMs;
   while (!(await check())) {
     if (Date.now() > deadline) throw new Error('waitFor timed out');
-    await new Promise((r) => setTimeout(r, 25));
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
 

@@ -2,14 +2,14 @@ import { TradeCandle } from '../coinbase/dto/trade-candle';
 import { ETH_USDC, USDC_WETH } from '../ethers/ethers.service';
 import {
   CandleVolumeTracker,
+  ETH,
   fromRaw,
   swapVolume,
   toRaw,
+  USDC,
   v2SwapVolume,
   volumeFields,
   vwap,
-  ETH,
-  USDC,
 } from './volume-math';
 
 const usdc = (n: number) => BigInt(Math.round(n * 1e6));

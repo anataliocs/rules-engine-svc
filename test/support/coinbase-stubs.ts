@@ -1,11 +1,11 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import {
   StartedWiremockContainer,
   WiremockContainer,
   WiremockRequestCriteria,
   WiremockStubMapping,
 } from '@hellaweb3/wiremock-testcontainers-nodejs';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 /**
  * WireMock stands in for both Coinbase APIs, whose paths don't overlap:

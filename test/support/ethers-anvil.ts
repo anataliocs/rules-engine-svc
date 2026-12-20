@@ -3,13 +3,14 @@ import {
   AnvilOptions,
 } from '@hellaweb3/foundryanvil-testcontainers-nodejs';
 import { readFileSync } from 'node:fs';
-import { StartedNetwork } from 'testcontainers';
 import { join } from 'node:path';
+import { StartedNetwork } from 'testcontainers';
+
 import {
   UNISWAP_V4_ETH_USDC_POOL_KEY,
   USDC_WETH,
 } from '../../src/ethers/ethers.service';
-import { PoolKey, poolIdOf } from '../../src/ethers/uniswap-v4-math';
+import { poolIdOf, PoolKey } from '../../src/ethers/uniswap-v4-math';
 
 /**
  * Anvil (a local Ethereum node) stands in for the WebSocket RPC node:

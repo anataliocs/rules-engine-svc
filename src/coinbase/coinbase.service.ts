@@ -1,13 +1,14 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Observable } from 'rxjs';
-import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
+
 import {
   CANDLE_GRANULARITIES,
   CandleGranularity,
   CandleWindow,
   CoinbaseExchangeSdkService,
 } from '../coinbaseexchangesdk/coinbase.exchange.sdk.service';
+import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
 import { toEthUsdcPriceUpdate } from '../common/price-utils';
 import { sharedPollingStream } from '../common/stream-utils';
 import { Candle } from './dto/candle';

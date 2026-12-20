@@ -1,4 +1,5 @@
 import { Subject } from 'rxjs';
+
 import { sharedSseStream } from './sse-utils';
 
 type Event = { type: string; id: number; data: string; retry: number };

@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { Observable, Subscriber } from 'rxjs';
+
 import { sharedEventStream, sharedPollingStream } from './stream-utils';
 
 const INTERVAL = 1000;

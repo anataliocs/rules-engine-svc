@@ -1,8 +1,9 @@
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
+
 import { CoinbaseService } from '../coinbase/coinbase.service';
-import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
 import { CoinbaseExchangeSdkService } from '../coinbaseexchangesdk/coinbase.exchange.sdk.service';
+import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
 import { FakeEthersSdk } from '../ethers/__fixtures__/fake-ethers-sdk';
 import { EthersService } from '../ethers/ethers.service';
 import { EthersSdkService } from '../etherssdk/ethers.sdk.service';

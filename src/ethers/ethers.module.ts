@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
+
 import { EthersSdkModule } from '../etherssdk/ethersSdk.module';
 import {
   ETH_USDC,
@@ -10,8 +11,8 @@ import {
   UNISWAP_V4_POOL_MANAGER,
   UNISWAP_V4_STATE_VIEW,
 } from './ethers.service';
-import { PoolKey, poolIdOf, validatePoolKey } from './uniswap-v4-math';
 import EthersSseController from './ethers.sse.controller';
+import { poolIdOf, PoolKey, validatePoolKey } from './uniswap-v4-math';
 
 /** Public, keyless Ethereum mainnet WebSocket RPC. */
 export const DEFAULT_WS_RPC_URL = 'wss://ethereum-rpc.publicnode.com';

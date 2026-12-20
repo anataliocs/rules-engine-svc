@@ -1,5 +1,6 @@
 import { Controller, Sse } from '@nestjs/common';
 import { Observable } from 'rxjs';
+
 import { sharedSseStream } from '../common/sse-utils';
 import { CoinbaseService } from './coinbase.service';
 import { Candle } from './dto/candle';

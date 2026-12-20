@@ -1,5 +1,4 @@
-import { createServer, Server, Socket } from 'node:net';
-import { AddressInfo } from 'node:net';
+import { AddressInfo, createServer, Server, Socket } from 'node:net';
 
 /**
  * A local TCP proxy in front of a node's WebSocket port, to cut the app's

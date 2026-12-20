@@ -1,5 +1,6 @@
 import { Observable, ReplaySubject, Subject } from 'rxjs';
 import { WebSocket } from 'ws';
+
 import { isAllowedOrigin } from '../app.setup';
 import { PRICE_SOURCES, PriceSource } from '../common/dto/price-update';
 import { VolumeTick } from './dto/volume-tick';

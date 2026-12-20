@@ -1,12 +1,13 @@
 import {
   DynamicModule,
   FactoryProvider,
-  ModuleMetadata,
   Module,
+  ModuleMetadata,
 } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { CoinbaseSdkService } from './coinbase.sdk.service';
+
 import { CONFIG_OPTIONS } from '../sdk/sdk.common';
+import { CoinbaseSdkService } from './coinbase.sdk.service';
 import { CoinbaseSdkConfig } from './coinbaseSdkConfig';
 
 interface CoinbaseSdkModuleAsyncOptions {

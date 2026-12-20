@@ -1,6 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { AddressInfo } from 'node:net';
-import { join } from 'node:path';
 import {
   id,
   Interface,
@@ -9,14 +6,18 @@ import {
   ZeroHash as ZERO_HASH,
   zeroPadValue,
 } from 'ethers';
+import { readFileSync } from 'node:fs';
+import { AddressInfo } from 'node:net';
+import { join } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
+
 import {
+  ETH_USDC,
   UNISWAP_V2_USDC_WETH_PAIR,
   UNISWAP_V3_USDC_WETH_POOL,
   UNISWAP_V4_POOL_MANAGER,
   UNISWAP_V4_STATE_VIEW,
   USDC_WETH,
-  ETH_USDC,
   v3Price,
 } from '../src/ethers/ethers.service';
 import { getAmountOut } from '../src/ethers/execution-quotes';

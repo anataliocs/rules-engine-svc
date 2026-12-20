@@ -1,12 +1,13 @@
 import {
   DynamicModule,
   FactoryProvider,
-  ModuleMetadata,
   Module,
+  ModuleMetadata,
 } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { EthersSdkService } from './ethers.sdk.service';
+
 import { CONFIG_OPTIONS } from '../sdk/sdk.common';
+import { EthersSdkService } from './ethers.sdk.service';
 import { EthersSdkConfig } from './ethersSdkConfig';
 
 interface EthersSdkModuleAsyncOptions {

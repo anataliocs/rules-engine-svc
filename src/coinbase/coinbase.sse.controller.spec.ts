@@ -1,11 +1,12 @@
-import { Test } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
 import { firstValueFrom, take, toArray } from 'rxjs';
-import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
+
 import {
   CandleTuple,
   CoinbaseExchangeSdkService,
 } from '../coinbaseexchangesdk/coinbase.exchange.sdk.service';
+import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
 import { candleWindow, CoinbaseService } from './coinbase.service';
 import CoinbaseSseController from './coinbase.sse.controller';
 

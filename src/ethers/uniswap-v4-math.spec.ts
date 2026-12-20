@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+
 import { activeTickRange, Q96, TickData } from './uniswap-v3-math';
 import {
   computeSwapStepV4,
@@ -7,8 +8,8 @@ import {
   hookPermissions,
   NATIVE_CURRENCY,
   NO_HOOKS,
-  PoolKey,
   poolIdOf,
+  PoolKey,
   protocolFeeFor,
   swapExactInputV4,
   swapFeeOf,

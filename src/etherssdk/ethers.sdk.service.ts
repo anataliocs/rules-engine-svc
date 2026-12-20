@@ -9,6 +9,7 @@ import {
   Result,
   WebSocketProvider,
 } from 'ethers';
+
 import {
   CONFIG_OPTIONS,
   SdkService,

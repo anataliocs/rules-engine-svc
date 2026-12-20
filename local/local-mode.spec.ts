@@ -1,8 +1,9 @@
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Server } from 'node:http';
-import { WebSocket } from 'ws';
 import { AddressInfo } from 'node:net';
+import { WebSocket } from 'ws';
+
 import { AppModule } from '../src/app.module';
 import { setupApp } from '../src/app.setup';
 import { PriceUpdate } from '../src/common/dto/price-update';

@@ -29,7 +29,7 @@ jobs:
 
       # eslint.config.mjs includes eslint-plugin-sonarjs (recommended rules).
       - name: Lint (ESLint + SonarJS)
-        run: pnpm exec eslint "{src,apps,libs,local}/**/*.ts"
+        run: pnpm exec eslint "{src,apps,libs,local,test}/**/*.ts"
 
       - name: Test
         run: pnpm exec jest --runInBand

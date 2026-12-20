@@ -10,6 +10,7 @@ import {
 } from '@nestjs/websockets';
 import { map, Observable, Subscription } from 'rxjs';
 import { WebSocket } from 'ws';
+
 import { isAllowedOrigin } from '../app.setup';
 import { PRICE_SOURCES } from '../common/dto/price-update';
 import { RollingVwapDto } from './dto/rolling-vwap';

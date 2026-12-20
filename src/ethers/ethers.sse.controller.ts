@@ -1,12 +1,13 @@
 import { Controller, Sse } from '@nestjs/common';
 import { Observable } from 'rxjs';
+
 import { sharedSseStream } from '../common/sse-utils';
-import { EthersService } from './ethers.service';
 import {
   UniswapV2PriceUpdate,
   UniswapV3PriceUpdate,
   UniswapV4PriceUpdate,
 } from './dto/price-updates';
+import { EthersService } from './ethers.service';
 
 /**
  * Serves each of `EthersService`'s price streams as SSE, one source per

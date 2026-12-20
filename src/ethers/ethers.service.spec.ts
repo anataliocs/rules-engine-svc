@@ -1,5 +1,6 @@
 import { Test } from '@nestjs/testing';
 import { firstValueFrom, take, toArray } from 'rxjs';
+
 import { EthersSdkService } from '../etherssdk/ethers.sdk.service';
 import {
   BLOCK,

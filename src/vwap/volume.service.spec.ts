@@ -2,9 +2,10 @@ import { NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { firstValueFrom, Observable, take, toArray } from 'rxjs';
+
 import { CoinbaseService } from '../coinbase/coinbase.service';
-import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
 import { CoinbaseExchangeSdkService } from '../coinbaseexchangesdk/coinbase.exchange.sdk.service';
+import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
 import {
   BLOCK,
   FakeEthersSdk,

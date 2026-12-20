@@ -10,6 +10,7 @@ import {
   Observable,
   Subscriber,
 } from 'rxjs';
+
 import { toEthUsdcPriceUpdate } from '../common/price-utils';
 import { sharedEventStream } from '../common/stream-utils';
 import {
@@ -56,8 +57,8 @@ import {
 import {
   NATIVE_CURRENCY,
   NO_HOOKS,
-  PoolKey,
   poolIdOf,
+  PoolKey,
   protocolFeeFor,
   swapExactInputV4,
   swapFeeOf,

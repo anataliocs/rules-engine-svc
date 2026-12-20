@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { merge, Observable, shareReplay } from 'rxjs';
+
 import { PRICE_SOURCES } from '../common/dto/price-update';
 import { RollingVwap, rollingVwap } from './rolling-vwap';
 import { VolumeService } from './volume.service';

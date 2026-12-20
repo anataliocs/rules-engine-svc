@@ -1,22 +1,7 @@
 import { Test } from '@nestjs/testing';
 import { firstValueFrom, Subscription, take, toArray } from 'rxjs';
+
 import { EthersSdkService } from '../etherssdk/ethers.sdk.service';
-import { SpotPrice } from './dto/spot-price';
-import { SWAP_GAS_UNITS, TICKET_SIZES } from './execution-quotes';
-import {
-  EthersService,
-  SPOT_PRICE_RETRY_BASE_MS,
-  spotPrice,
-  UNISWAP_V2_USDC_WETH_PAIR,
-  UNISWAP_V3_USDC_WETH_POOL,
-  UNISWAP_V4_ETH_USDC_POOL_KEY,
-  UNISWAP_V4_POOL_MANAGER,
-  UNISWAP_V4_STATE_VIEW,
-  USDC_WETH,
-} from './ethers.service';
-import EthersSseController from './ethers.sse.controller';
-import { getSqrtRatioAtTick } from './uniswap-v3-math';
-import { PoolKey, poolIdOf } from './uniswap-v4-math';
 import {
   BLOCK,
   FakeEthersSdk,
@@ -30,6 +15,22 @@ import {
   V4_STATE,
   weth,
 } from './__fixtures__/fake-ethers-sdk';
+import { SpotPrice } from './dto/spot-price';
+import {
+  EthersService,
+  SPOT_PRICE_RETRY_BASE_MS,
+  spotPrice,
+  UNISWAP_V2_USDC_WETH_PAIR,
+  UNISWAP_V3_USDC_WETH_POOL,
+  UNISWAP_V4_ETH_USDC_POOL_KEY,
+  UNISWAP_V4_POOL_MANAGER,
+  UNISWAP_V4_STATE_VIEW,
+  USDC_WETH,
+} from './ethers.service';
+import EthersSseController from './ethers.sse.controller';
+import { SWAP_GAS_UNITS, TICKET_SIZES } from './execution-quotes';
+import { getSqrtRatioAtTick } from './uniswap-v3-math';
+import { poolIdOf, PoolKey } from './uniswap-v4-math';
 
 const idOf = (event: MessageEvent<unknown>): number =>
   (event as unknown as { id: number }).id;

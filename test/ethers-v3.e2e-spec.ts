@@ -1,22 +1,23 @@
-import { Test } from '@nestjs/testing';
-import { INestApplication } from '@nestjs/common';
-import { App } from 'supertest/types';
-import { firstValueFrom, Subscription } from 'rxjs';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { firstValueFrom, Subscription } from 'rxjs';
+import { App } from 'supertest/types';
+
 import { AppModule } from '../src/app.module';
 import { setupApp } from '../src/app.setup';
-import {
-  EthersSdkService,
-  RECONNECT_BASE_DELAY_MS,
-} from '../src/etherssdk/ethers.sdk.service';
 import { UniswapV3PriceUpdate } from '../src/ethers/dto/price-updates';
 import {
   SPOT_PRICE_RETRY_BASE_MS,
   USDC_WETH,
 } from '../src/ethers/ethers.service';
-import { SWAP_GAS_UNITS, TICKET_SIZES } from '../src/ethers/execution-quotes';
 import EthersSseController from '../src/ethers/ethers.sse.controller';
+import { SWAP_GAS_UNITS, TICKET_SIZES } from '../src/ethers/execution-quotes';
 import { getSqrtRatioAtTick } from '../src/ethers/uniswap-v3-math';
+import {
+  EthersSdkService,
+  RECONNECT_BASE_DELAY_MS,
+} from '../src/etherssdk/ethers.sdk.service';
 import {
   startCoinbaseWiremock,
   useCoinbaseWiremock,
@@ -61,7 +62,7 @@ async function waitFor(
   const deadline = Date.now() + timeoutMs;
   while (!(await check())) {
     if (Date.now() > deadline) throw new Error('waitFor timed out');
-    await new Promise((r) => setTimeout(r, 25));
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
 

@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+
 import { CoinbaseModule } from '../coinbase/coinbase.module';
 import { EthersModule } from '../ethers/ethers.module';
 import { VolumeService } from './volume.service';

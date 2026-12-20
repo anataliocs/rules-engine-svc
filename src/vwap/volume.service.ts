@@ -11,6 +11,7 @@ import {
   share,
   timer,
 } from 'rxjs';
+
 import { CoinbaseService } from '../coinbase/coinbase.service';
 import { ETH_USDC_PAIR, PriceSource } from '../common/dto/price-update';
 import { assertEthUsdc } from '../common/price-utils';

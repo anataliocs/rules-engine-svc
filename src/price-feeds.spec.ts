@@ -1,14 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
-import { firstValueFrom, merge, Observable, scan, filter, map } from 'rxjs';
-import { CoinbaseSdkService } from './coinbasesdk/coinbase.sdk.service';
-import { CoinbaseExchangeSdkService } from './coinbaseexchangesdk/coinbase.exchange.sdk.service';
+import { filter, firstValueFrom, map, merge, Observable, scan } from 'rxjs';
+
 import { CoinbaseModule } from './coinbase/coinbase.module';
 import { CoinbaseService } from './coinbase/coinbase.service';
 import { CoinbasePriceUpdate } from './coinbase/dto/token-price';
+import { CoinbaseExchangeSdkService } from './coinbaseexchangesdk/coinbase.exchange.sdk.service';
+import { CoinbaseSdkService } from './coinbasesdk/coinbase.sdk.service';
 import { PriceSource, PriceUpdate } from './common/dto/price-update';
-import { EthersSdkService } from './etherssdk/ethers.sdk.service';
 import { BLOCK, FakeEthersSdk } from './ethers/__fixtures__/fake-ethers-sdk';
 import {
   UniswapV2PriceUpdate,
@@ -17,6 +17,7 @@ import {
 } from './ethers/dto/price-updates';
 import { EthersModule } from './ethers/ethers.module';
 import { EthersService } from './ethers/ethers.service';
+import { EthersSdkService } from './etherssdk/ethers.sdk.service';
 
 const byText = (a: string, b: string) => a.localeCompare(b);
 

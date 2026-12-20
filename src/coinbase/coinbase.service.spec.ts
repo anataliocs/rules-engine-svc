@@ -2,8 +2,9 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { firstValueFrom, take, toArray } from 'rxjs';
-import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
+
 import { CoinbaseExchangeSdkService } from '../coinbaseexchangesdk/coinbase.exchange.sdk.service';
+import { CoinbaseSdkService } from '../coinbasesdk/coinbase.sdk.service';
 import { CoinbaseService, PRICE_POLL_INTERVAL_MS } from './coinbase.service';
 import CoinbaseSseController from './coinbase.sse.controller';
 

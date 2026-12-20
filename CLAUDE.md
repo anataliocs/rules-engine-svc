@@ -16,7 +16,7 @@ hydrated via `StateView`. All carry execution quotes per ticket size.
 pnpm check          # lint (ESLint + SonarJS) → typecheck → unit tests → build (stops at the first failure)
 pnpm start:dev      # watch mode, http://127.0.0.1:3000
 pnpm build          # nest build
-pnpm lint           # eslint --fix (incl. eslint-plugin-sonarjs recommended; CI runs the same config)
+pnpm lint           # eslint --fix over src+test (sonarjs, eslint-plugin-import, perfectionist import/export sorting, eslint-plugin-promise; CI runs the same config)
 npx tsc --noEmit -p tsconfig.json   # typecheck src + test
 pnpm test           # unit tests (src/**/*.spec.ts), fake timers, no network
 pnpm test:e2e       # e2e (test/*.e2e-spec.ts) – Docker must be running

@@ -4,6 +4,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+
 import {
   LiquidityChangeListener,
   PairReserves,
@@ -12,12 +13,12 @@ import {
   SwapListener,
   SyncListener,
   SyncLog,
+  V2SwapAmounts,
+  V2SwapListener,
   V3PriceState,
   V4PoolChangeListener,
   V4PriceState,
   V4SwapListener,
-  V2SwapAmounts,
-  V2SwapListener,
 } from '../../etherssdk/ethers.sdk.service';
 import {
   UNISWAP_V2_USDC_WETH_PAIR,

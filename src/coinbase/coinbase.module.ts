@@ -1,7 +1,8 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { CoinbaseSdkModule } from '../coinbasesdk/coinbaseSdk.module';
+
 import { CoinbaseExchangeSdkModule } from '../coinbaseexchangesdk/coinbaseExchangeSdk.module';
+import { CoinbaseSdkModule } from '../coinbasesdk/coinbaseSdk.module';
 import { CoinbaseService, DEFAULT_CANDLE_PRODUCT_ID } from './coinbase.service';
 import CoinbaseSseController from './coinbase.sse.controller';
 

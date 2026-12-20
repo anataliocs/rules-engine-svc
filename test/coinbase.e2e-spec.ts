@@ -1,8 +1,9 @@
-import { Test } from '@nestjs/testing';
-import { INestApplication } from '@nestjs/common';
-import { App } from 'supertest/types';
-import { firstValueFrom, take, toArray } from 'rxjs';
 import { StartedWiremockContainer } from '@hellaweb3/wiremock-testcontainers-nodejs';
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { firstValueFrom, take, toArray } from 'rxjs';
+import { App } from 'supertest/types';
+
 import { AppModule } from '../src/app.module';
 import { setupApp } from '../src/app.setup';
 import { PRICE_POLL_INTERVAL_MS } from '../src/coinbase/coinbase.service';
@@ -174,7 +175,9 @@ describe('Coinbase API (e2e)', () => {
     'stops polling Coinbase once the last client disconnects',
     async () => {
       await firstValueFrom(sse.ethUsdcPrice());
-      await new Promise((r) => setTimeout(r, PRICE_POLL_INTERVAL_MS * 1.5));
+      await new Promise((resolve) =>
+        setTimeout(resolve, PRICE_POLL_INTERVAL_MS * 1.5),
+      );
 
       expect(await wiremock.countRequests(ethUsdcPolls)).toBe(1);
     },
