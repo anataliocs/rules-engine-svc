@@ -693,7 +693,9 @@ export class EthersService implements OnModuleInit {
       } catch (err) {
         if (!(err instanceof MissingTickData)) throw err;
         if (loads === MAX_TICK_LOADS) {
-          throw new Error(`Needs more than ${MAX_TICK_LOADS} tick reads`);
+          throw new Error(`Needs more than ${MAX_TICK_LOADS} tick reads`, {
+            cause: err,
+          });
         }
         const { need } = err;
         if ('wordPos' in need) {
